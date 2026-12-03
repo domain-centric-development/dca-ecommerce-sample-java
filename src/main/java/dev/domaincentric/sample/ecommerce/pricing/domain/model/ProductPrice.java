@@ -6,6 +6,7 @@ import dev.domaincentric.sample.ecommerce.pricing.domain.event.PriceCreated;
 import dev.domaincentric.sample.ecommerce.sharedkernel.domain.model.Price;
 import dev.domaincentric.sample.ecommerce.sharedkernel.domain.model.ProductId;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 
 /**
  * ProductPrice Aggregate Root.
@@ -58,7 +59,7 @@ public final class ProductPrice extends BaseAggregateRoot<ProductPrice, PriceId>
   public static ProductPrice create(final ProductId productId, final Price price) {
     validatePriceGreaterThanZero(price);
     final PriceId priceId = PriceId.generate();
-    final Instant effectiveFrom = Instant.now();
+    final Instant effectiveFrom = now();
     final ProductPrice productPrice = new ProductPrice(priceId, productId, price, effectiveFrom);
     productPrice.registerEvent(PriceCreated.now(priceId, productId, price, effectiveFrom));
     return productPrice;
@@ -111,7 +112,7 @@ public final class ProductPrice extends BaseAggregateRoot<ProductPrice, PriceId>
     validatePriceGreaterThanZero(newPrice);
 
     final Price oldPrice = this.currentPrice;
-    final Instant newEffectiveFrom = Instant.now();
+    final Instant newEffectiveFrom = now();
 
     this.currentPrice = newPrice;
     this.effectiveFrom = newEffectiveFrom;
@@ -121,5 +122,13 @@ public final class ProductPrice extends BaseAggregateRoot<ProductPrice, PriceId>
 
   private static void validatePriceGreaterThanZero(final Price price) {
     if (price == null) throw new IllegalArgumentException("Price is required");
+  }
+
+  /**
+   * The present moment at the microsecond precision a moment of this aggregate is kept at, so the
+   * value it holds is the value it reads back after a save.
+   */
+  private static Instant now() {
+    return Instant.now().truncatedTo(ChronoUnit.MICROS);
   }
 }

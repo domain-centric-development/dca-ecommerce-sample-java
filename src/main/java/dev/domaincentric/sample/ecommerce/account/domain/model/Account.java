@@ -12,6 +12,7 @@ import dev.domaincentric.sample.ecommerce.sharedkernel.domain.model.Role;
 import dev.domaincentric.sample.ecommerce.sharedkernel.domain.model.UserId;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
@@ -127,8 +128,7 @@ public final class Account extends BaseAggregateRoot<Account, AccountId> {
     final Set<Role> defaultRoles = Set.of(Role.CUSTOMER);
 
     final Account account =
-        new Account(
-            accountId, email, owner, currentUserId, hashedPassword, defaultRoles, Instant.now());
+        new Account(accountId, email, owner, currentUserId, hashedPassword, defaultRoles, now());
 
     // Raise domain events
     account.registerEvent(AccountRegistered.now(accountId, email, owner, currentUserId));
@@ -238,7 +238,7 @@ public final class Account extends BaseAggregateRoot<Account, AccountId> {
     if (!status.canLogin()) {
       throw new AccountNotAccessibleException(this.id, status);
     }
-    this.lastLoginAt = Instant.now();
+    this.lastLoginAt = now();
     registerEvent(AccountLoggedIn.now(this.id));
   }
 
@@ -301,5 +301,13 @@ public final class Account extends BaseAggregateRoot<Account, AccountId> {
     final LocalDate previousDateOfBirth = owner.dateOfBirth();
     this.owner = owner.withDateOfBirth(newDateOfBirth);
     registerEvent(AccountOwnerDateOfBirthChanged.now(this.id, previousDateOfBirth, newDateOfBirth));
+  }
+
+  /**
+   * The present moment at the microsecond precision a moment of this aggregate is kept at, so the
+   * value it holds is the value it reads back after a save.
+   */
+  private static Instant now() {
+    return Instant.now().truncatedTo(ChronoUnit.MICROS);
   }
 }
