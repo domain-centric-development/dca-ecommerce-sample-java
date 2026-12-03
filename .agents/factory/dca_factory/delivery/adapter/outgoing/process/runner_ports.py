@@ -5,10 +5,12 @@ holds."""
 
 from __future__ import annotations
 
+from ..files.red_ledger_files import RED_LEDGER
 from ....domain.model.stage import Role
 from ..pipeline.stage_rows import stage_of
 
 from ....application.shared.run_outcome import GateOutcome, MergeOutcome, RunOutcome
+from ....application.status.show_status import GATE_STEP
 from .outcomes import gate_outcome_of, maybe_outcome_of, merge_outcome_of, outcome_of
 
 import contextlib
@@ -17,21 +19,26 @@ import time
 import typing
 from ..git.worktree_steps import integrate_prepare, worktree_prune
 from .....sharedkernel.adapter.outgoing.profile.profile_files import place, shown
-from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
+from .....sharedkernel.adapter.outgoing.markdown.front_matter import MarkdownError, read_text
 from ..claims.remote_claims import claim_config_here
 from ..git.integration import lost_text, main_tests_lost
 from ..tools.agents import TOOL
 from ..tools.tool_processes import TIMED_OUT, utc
 from ..files.request_files import out_path, prune_outputs, stamp_utc
 from ....domain.model.reach import Reach
-from .factory_process import running_page
+from .factory_process import FACTORY_FILE, ROLE_REQUESTS, own_file, read_json, running_page
+from .desired_state import stop_record
 from ..files.decision_record_files import project_record_path
 from ....application.shared.request_skill import HandedFileRead, SkillRun
 from ....application.shared.backlog_schedule import ScheduleRead
 from ....domain.model.jump import Jumped, Restarted
-from ....domain.model.stage import StageName, StoryKind
+from ....domain.model.stage import RefusalClass, StageName, StoryKind
 from ....domain.model.story_state import GateReport, Judged, Rounds
-from ..files.run_marks import judged_of
+from ..files.run_marks import backlog_digest, judged_of, round_ran
+from ..files.story_layout import find_story
+from ..files.review_files import review_facts
+from ....domain.model.story_review import ReviewStanding
+from ....application.shared.reread_journal import RereadAsked
 from ..files.judge_rows_files import judge_rows, keep_judged_diff
 from ..files.judge_record import answered_places, record_judge_round, record_verdict
 from ....domain.model.judge_rows import JudgeRow
@@ -122,6 +129,8 @@ class RunnerRequestSkill(RequestSkill):
             return words
         if kind == "release":
             return f"release {request.get('story') or request.get('epic')}"
+        if kind == "reread":
+            return f"reread {story}"
         if kind in ("stories", "journey"):
             return f"{kind} {request['epic']}"
         if kind == "epic-from":
@@ -190,9 +199,7 @@ class RunnerRequestSkill(RequestSkill):
                          f"{', '.join(records)}). Read the answer and go on from there — write nothing the answer and "
                          f"the request do not settle.")
         story = (request.get("story") or "").split()
-        lines.append(self._run.where_things_are(tool, story[0] if len(story) == 1 else None, rules=True)
-                     + " For a request, also `bash .agents/factory/factory.sh` backlog, status, decisions, discover, "
-                     "spec-delta and help.")
+        lines.append(self._run.where_things_are(tool, story[0] if len(story) == 1 else None, rules=True))
         return "\n\n".join(lines)
 
 
@@ -217,10 +224,18 @@ class RunnerStages(StoryRunJournal, StageSteps):
         self._run.between_stages(story, self._tool)
 
     def gate(self, stage: str, story: str) -> GateOutcome:
-        return gate_outcome_of(self._run.gate(stage, story))
+        """The runner checks a gate itself, between two stages: journaled as its step (`gate-<stage>`), so the status
+        shows the story running while it does."""
+        with self._run.step(story, GATE_STEP + stage):
+            return gate_outcome_of(self._run.gate(stage, story))
+
+    def gate_before(self, stage: str, story: str) -> GateOutcome:
+        with self._run.step(story, GATE_STEP + stage):
+            return gate_outcome_of(self._run.gate_before(stage, story))
 
     def quiet_gate(self, stage: str, story: str) -> GateOutcome:
-        return gate_outcome_of(self._run.quiet_gate(stage, story))
+        with self._run.step(story, GATE_STEP + stage):
+            return gate_outcome_of(self._run.quiet_gate(stage, story))
 
     def report(self, story: str, stage: str) -> GateReport:
         path = f"{self._run.runs}/{story}/.gate-{stage}.txt"
@@ -240,6 +255,25 @@ class RunnerStages(StoryRunJournal, StageSteps):
 
     def asks_human(self, story: str, stage: str) -> bool:
         return self._run.asks_human(self._run.artefact(story, stage))
+
+    def stale_review(self, story: str) -> typing.Optional[str]:
+        try:
+            path = find_story(os.path.join(self._run.pwd, place("epics")), story)
+            facts = review_facts(self._run.pwd, path, self._run.profile())
+        except (MarkdownError, OSError):
+            return None
+        stale = facts.needs_review() and facts.review is not None and facts.review.standing is ReviewStanding.STALE
+        return facts.digest.value if stale else None
+
+    def reread(self, story: str, digest: str) -> RereadAsked:
+        """Asked in the main checkout, as a request is written there: a story's worktree holds no queue."""
+        asked: typing.List[RereadAsked] = []
+
+        def ask(home: str, story: str) -> int:
+            asked.append(self._run.cases.ask_reread(self._run, story, digest))
+            return 0
+        self._run.as_home(ask, story, capture="none")
+        return asked[0]
 
     def stopped_for_human(self, story: str, stage: str) -> RunOutcome:
         return outcome_of(self._run.stopped_for_human(self._run.artefact(story, stage), stage, story))
@@ -270,18 +304,21 @@ class RunnerStages(StoryRunJournal, StageSteps):
     def verifier(self, story: str, stages: typing.Sequence[str], dry: bool) -> RunOutcome:
         return outcome_of(self._run.verifier_window(story, self._tool, stages, dry))
 
-    def sent_back(self, story: str) -> bool:
-        return self._run.back_to(story, stage_of(Role.BUILDS)) == stage_of(Role.TESTS)
+    def refusal(self, story: str, stage: StageName) -> typing.Optional[RefusalClass]:
+        return self._run.refusal_of(story, stage.value)
 
-    def repaired(self, story: str) -> bool:
-        return newer(f"{self._run.runs}/{story}/tidy.md", f"{self._run.runs}/{story}/build.md")
+    def repaired(self, story: str, sender: StageName, receiver: StageName) -> bool:
+        """The round <sender>'s refusal asks for already ran: <receiver>'s gate passed after <sender>'s file, as it
+        says so now, was written — read from the journal's entries, never from where a window began (WP-243 #25)."""
+        self._run.profile()
+        return round_ran(place("runs"), story, sender.value, receiver.value)
 
     def red_proof(self, story: str) -> bool:
         ledger = self.red_ledger(story)
         return os.path.isfile(ledger) and os.path.getsize(ledger) > 0
 
     def red_ledger(self, story: str) -> str:
-        return f"{self._run.evidence(story)}/.tests-red"
+        return f"{self._run.evidence(story)}/{RED_LEDGER}"
 
     def bump(self, story: str) -> Rounds:
         return Rounds(self._run.bump_rounds(story))
@@ -304,10 +341,6 @@ class RunnerStages(StoryRunJournal, StageSteps):
 
     def record_judge_round(self, story: str) -> None:
         record_judge_round(self._run.runs, story)
-
-    def back(self, story: str) -> typing.Optional[StageName]:
-        back = self._run.back_to(story)
-        return StageName(back) if back else None
 
     def in_worktree(self) -> bool:
         return bool(os.environ.get("FACTORY_HOME"))
@@ -420,6 +453,12 @@ class RunnerBacklog(BacklogSchedule, BacklogCheckout, BacklogWorker):
         following = tuple((text.split(" ", 1)[0], text.split(" ", 1)[-1]) for text in named if not text.startswith("none"))
         return ScheduleRead(True, out, following, any(line.startswith("wait: yes") for line in lines))
 
+    def digest(self, story: str) -> str:
+        try:
+            return backlog_digest(find_story(os.path.join(self._run.home, place("epics")), story))
+        except (MarkdownError, OSError):
+            return ""
+
     def prune(self) -> None:
         with self._run.locked():
             self._run.as_home(lambda home: worktree_prune(home, place("epics")), capture="none")
@@ -428,7 +467,7 @@ class RunnerBacklog(BacklogSchedule, BacklogCheckout, BacklogWorker):
         return self._run.renew()
 
     def stop_asked(self) -> typing.Optional[str]:
-        return self._run.stop_file if os.path.isfile(self._run.stop_file) else None
+        return self._run.stop_file if stop_record(self._run.stop_file, self._run.worker) is not None else None
 
     def stop_place(self) -> str:
         return self._run.stop_file
@@ -437,13 +476,10 @@ class RunnerBacklog(BacklogSchedule, BacklogCheckout, BacklogWorker):
         self._run.backlog_seen = os.path.isfile(self._run.backlog_file)
         return self._run.backlog_seen
 
-    def backlog_off(self) -> None:
-        with contextlib.suppress(OSError):
-            os.remove(self._run.backlog_file)
-        self._run.backlog_seen = False
-
-    def page_open(self) -> bool:
-        return running_page(self._run.home) is not None
+    def page_left(self) -> bool:
+        started = read_json(own_file(FACTORY_FILE)) or {}
+        return started.get("role") == ROLE_REQUESTS and str(started.get("pid")) == self._run.worker.rsplit(":", 1)[-1] \
+            and running_page(self._run.home) is None
 
     def claims(self) -> str:
         if not claim_config_here(self._run.home):

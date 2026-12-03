@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import typing
 
-from ....building_blocks import DomainException
+from ....building_blocks import DomainException, UseCaseException
 from ...domain.model.stage import Role, Stage, StageName, StoryKind, TESTED_KINDS, Trait
-from ...domain.model.plan_facts import HandOverName
+from ...domain.model.hand_over import HAND_OVER_BLOCK_CONTRACT
+from ...domain.model.plan_facts import Amendments, HandOverName
 from ...domain.model.profile_facts import ContractNumber
 from ...domain.model.story_words import Count, Place, ScenarioKey, Selector
 from ...domain.model.test_facts import MappedTest, TestTable
@@ -27,12 +28,15 @@ from ...domain.service.spec_checks import SpecChecks
 from ...domain.service.story_checks import StoryChecks
 from ...domain.service.test_checks import TestChecks
 from ...domain.service.then_checks import ThenChecks
+from ...domain.service.plan_fact_checks import PlanFactChecks
 from .apply_answer import ApplyAnswerCommand
 from .check_stage import check, Run
-from .pipeline_workflow import workflow
+from ..shared.pipeline_workflow import workflow
 
 #: The contract that holds a build to the plan's files, and the one that holds a criterion's test to the real use case.
 PLAN_FILES_CONTRACT = ContractNumber(22)
+#: From this contract a judge round's build hand-over names the cause of each fix (`fix-cause`).
+CAUSE_CONTRACT = ContractNumber(42)
 TESTS_REAL_CONTRACT = ContractNumber(21)
 #: The contract that holds a criterion's adapter test to the name the plan gave it.
 TESTS_PLANNED_CONTRACT = ContractNumber(34)
@@ -44,6 +48,8 @@ INVARIANTS_COVER_CONTRACT = ContractNumber(36)
 MINOR_QUESTION_CONTRACT = ContractNumber(36)
 #: The contract that holds the plan to what its gate passed, once a later stage ran.
 PLAN_KEPT_CONTRACT = ContractNumber(38)
+#: The plan holds the facts its skeleton rendered from the project's files (WP-243 #39).
+PLAN_FACTS_CONTRACT = ContractNumber(47)
 TESTS_MAPPED = CheckName("tests-mapped")
 
 
@@ -74,7 +80,8 @@ def red(stage: Stage) -> bool:
 
 
 def mapped(run: Run) -> typing.Tuple[MappedTest, ...]:
-    """The run's tests table, read once with each test's file, command and title check."""
+    """The run's tests table, read once with each test's file, command and the title an end-user test is reported
+    under."""
     cached = getattr(run, "mapped_tests", None)
     if cached is None or cached[0] is not run.mapping or cached[1] is not run.located:
         cached = (run.mapping, run.located, run.tests.mapped(run.body, run.mapping or {}, run.located or {}))
@@ -111,6 +118,21 @@ def _outcome_named(run: Run) -> None:
     run.result.take(BacklogChecks.outcome(run.story, run.contract, run.evidence))
 
 
+@check("story-words", stages=("plan",), kinds=TESTED_KINDS, rule="GATE-STORY-WORDS")
+def _story_words(run: Run) -> None:
+    run.result.take(BacklogChecks.words(run.story, run.evidence))
+
+
+@check("depends-on", stages=("plan",), rule="GATE-DEPENDS-ON")
+def _depends_on(run: Run) -> None:
+    run.result.take(BacklogChecks.cycle(run.story, run.evidence.dependency_graph()))
+
+
+@check("story-review", stages=("plan",), kinds=TESTED_KINDS, rule="GATE-STORY-REVIEW")
+def _story_review(run: Run) -> None:
+    run.result.take(BacklogChecks.review(run.story, run.evidence))
+
+
 @check("rounds", rule="GATE-ROUNDS")
 def _rounds(run: Run) -> None:
     run.result.take(StoryChecks.rounds(run.story, run.evidence))
@@ -122,7 +144,7 @@ def _pipeline(run: Run) -> None:
     run.result.take(GuardChecks.untouched(run.story, run.evidence))
 
 
-@check("guarded", stages=("plan",), rule="GATE-GUARDED")
+@check("guarded", stages=("plan",), rule="GATE-GUARDED", judges_output=True)
 def _guarded(run: Run) -> None:
     run.result.take(GuardChecks.announced(run.story, run.evidence))
 
@@ -140,6 +162,20 @@ def _brief(run: Run) -> None:
                                                HandOverName(stage.hand_over.value)).findings())
 
 
+@check("hand-over", stages=lambda stage: Trait.POST_GATED in stage.traits, rule="GATE-HAND-OVER")
+def _hand_over(run: Run) -> None:
+    """The hand-overs this gate holds to their brief hold their block to the stage table: what the factory reads of a
+    hand-over is its block, so a field it cannot take is refused here, not guessed at by a later reader."""
+    if run.contract.value < HAND_OVER_BLOCK_CONTRACT.value:
+        return
+    for stage in workflow().briefed_at(StageName(run.stage.name), StoryKind(run.kind)):
+        if stage.hand_over is None:
+            continue
+        block = run.evidence.hand_over(StoryId(run.story_id), stage.name, HandOverName(stage.hand_over.value))
+        if block is not None:
+            run.result.take(block.form_findings())
+
+
 @check("spec-delta", stages=("test",), rule="GATE-SPEC-DELTA")
 def _spec_delta(run: Run) -> None:
     run.result.take(SpecChecks.delta(run.story, run.evidence))
@@ -150,6 +186,11 @@ def _spec_tests(run: Run) -> None:
     run.result.take(SpecChecks.tests(run.story, table_tests(run.mapping), run.evidence))
 
 
+@check("spec-shape", stages=after_plan, rule="GATE-SPEC-SHAPE")
+def _spec_shape(run: Run) -> None:
+    run.result.take(SpecChecks.shape(run.story, run.main_line if run.stage.name == "integrate" else run.evidence))
+
+
 @check("tests-committed", stages=("integrate",), kinds=TESTED_KINDS, rule="GATE-TESTS-COMMITTED")
 def _tests_committed(run: Run) -> None:
     run.result.take(SpecChecks.committed(run.story, table_tests(run.mapping), run.evidence))
@@ -158,7 +199,18 @@ def _tests_committed(run: Run) -> None:
 @check("plan-files", stages=("build",), rule="GATE-PLAN-FILES")
 def _plan_files(run: Run) -> None:
     if run.contract.value >= PLAN_FILES_CONTRACT.value:
-        run.result.take(DesignChecks.plan_files(run.story, run.evidence))
+        run.result.take(DesignChecks.plan_files(run.story, run.evidence, amendments(run)))
+
+
+@check("round-scope", stages=("build",), rule="GATE-ROUND-SCOPE")
+def _round_scope(run: Run) -> None:
+    run.result.take(KeptChecks.round_scope(run.story, StageName(run.stage.name), mapped(run), run.evidence))
+
+
+@check("fix-cause", stages=("build",), rule="GATE-FIX-CAUSE")
+def _fix_cause(run: Run) -> None:
+    if run.contract.value >= CAUSE_CONTRACT.value:
+        run.result.take(KeptChecks.fix_cause(run.story, StageName(run.stage.name), run.evidence))
 
 
 @check("size", stages=weighed, rule="GATE-SIZE")
@@ -203,20 +255,27 @@ def _files_listed(run: Run) -> None:
     run.result.take(KeptChecks(workflow()).tests_kept(run.story, run.evidence))
 
 
+@check("invariants", stages=lambda stage: red(stage) or stage.role is Role.PLANS, rule="GATE-INVARIANTS",
+       judges_output=True)
+def _invariants(run: Run) -> None:
+    """At the plan gate the line each changed domain type has under `## Invariants` — the plan is where it is missing;
+    at a red gate the whole check: the line, the table and each rule's own test."""
+    if run.stage.name == workflow().role(Role.PLANS).value:
+        run.result.take(DesignChecks.invariants_named(run.story, plan_held_to(run), run.evidence))
+    else:
+        run.result.take(DesignChecks.invariants(run.story, run.contract, mapped(run), run.evidence))
+
+
 @check("test-design", stages=red, rule=(
     "GATE-PLAN-LEVELS",
-    "GATE-INVARIANTS",
     "GATE-LEVELS",
     "GATE-CLAUSES",
-    "GATE-TEST-TITLES",
 ))
 def _test_design(run: Run) -> None:
     run.result.take(TestChecks.plan_levels(run.story, run.evidence))
     tests = mapped(run)
-    run.result.take(DesignChecks.invariants(run.story, run.contract, tests, run.evidence))
     run.result.take(TestChecks.levels(run.story, run.contract, tests, run.evidence))
     run.result.take(DesignChecks.clauses(run.story, run.contract, tests, run.evidence))
-    run.result.take(TestChecks.titles(run.story, run.contract, tests, run.evidence))
 
 
 @check("tests-real", stages=("test", "adopt"), rule="GATE-TESTS-REAL")
@@ -228,25 +287,43 @@ def _tests_real(run: Run) -> None:
 def plan_held_to(run: Run) -> ContractNumber:
     """The contract a check of the plan's form holds this story's plan to: the profile's, never a later one than the
     plan came about under (`PlanOrigin`) — a check introduced after a plan was written does not reach back to it."""
-    return run.evidence.plan_origin(run.story.id).held_to(run.contract)
+    profile: ContractNumber = run.contract
+    return typing.cast(ContractNumber, run.evidence.plan_origin(run.story.id).held_to(profile))
+
+
+def amendments(run: Run) -> Amendments:
+    """What the stages after the plan amended of it, read once per gate run — the one reader `plan-files`,
+    `invariants-cover` and `tests-planned` take it from, the homes the plan's contract had (`plan_held_to`)."""
+    cached = getattr(run, "plan_amendments", None)
+    if cached is None:
+        cached = run.evidence.amendments(run.story.id, plan_held_to(run))
+        run.plan_amendments = cached
+    return typing.cast(Amendments, cached)
 
 
 @check("tests-planned", stages=("test",), kinds=frozenset((StoryKind.STORY,)), rule="GATE-TESTS-PLANNED")
 def _tests_planned(run: Run) -> None:
     if plan_held_to(run).value >= TESTS_PLANNED_CONTRACT.value:
-        run.result.take(DesignChecks.tests_planned(run.story, mapped(run), run.evidence))
+        run.result.take(DesignChecks.tests_planned(run.story, mapped(run), run.evidence, amendments(run)))
 
 
-@check("adapter-shape", stages=("plan",), kinds=frozenset((StoryKind.STORY,)), rule="GATE-ADAPTER-SHAPE")
+@check("adapter-shape", stages=("plan",), kinds=frozenset((StoryKind.STORY,)), rule="GATE-ADAPTER-SHAPE",
+       judges_output=True)
 def _adapter_shape(run: Run) -> None:
     if plan_held_to(run).value >= ADAPTER_SHAPE_CONTRACT.value:
         run.result.take(ThenChecks.adapter_shape(run.story, run.evidence))
 
 
+@check("plan-facts", stages=("plan",), rule="GATE-PLAN-FACTS", judges_output=True)
+def _plan_facts(run: Run) -> None:
+    if plan_held_to(run).value >= PLAN_FACTS_CONTRACT.value:
+        run.result.take(PlanFactChecks.held(run.story, run.evidence))
+
+
 @check("invariants-cover", stages=("build", "tidy"), kinds=frozenset((StoryKind.STORY,)), rule="GATE-INVARIANTS-COVER")
 def _invariants_cover(run: Run) -> None:
     if plan_held_to(run).value >= INVARIANTS_COVER_CONTRACT.value:
-        run.result.take(DesignChecks.invariants_cover(run.story, run.evidence))
+        run.result.take(DesignChecks.invariants_cover(run.story, run.evidence, amendments(run)))
 
 
 @check("minor-question", stages=("test", "build", "tidy"), rule="GATE-MINOR-QUESTION")
@@ -270,7 +347,7 @@ def _tests_assert_then(run: Run) -> None:
 def _red_proof(run: Run) -> None:
     # the red proof compares digests, so it belongs here, before any process
     if run.expected == "green":
-        run.result.take(KeptChecks.red_proof(run.story, StageName(run.stage.name), mapped(run), run.evidence))
+        run.result.take(KeptChecks(workflow()).red_proof(run.story, StageName(run.stage.name), mapped(run), run.evidence))
 
 
 @check("suites", rule="GATE-SUITES")
@@ -288,7 +365,7 @@ def _decisions(run: Run) -> None:
         if isinstance(item, Applying):
             try:
                 applied = run.answers.execute(ApplyAnswerCommand(run.story.id, item.record, item.stage, run.now()))
-            except DomainException as refused:
+            except (DomainException, UseCaseException) as refused:
                 run.result.fail("decisions", str(refused))
                 continue
             run.result.take((item.finding(applied.written),))
@@ -296,7 +373,7 @@ def _decisions(run: Run) -> None:
             run.result.take((item,))
 
 
-@check("plan-adopts", stages=("plan",), rule="GATE-PLAN-ADOPTS")
+@check("plan-adopts", stages=("plan",), rule="GATE-PLAN-ADOPTS", judges_output=True)
 def _plan_adopts(run: Run) -> None:
     run.result.take(AdoptChecks.found(run.story, run.evidence))
 

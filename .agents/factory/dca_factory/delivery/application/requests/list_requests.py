@@ -6,7 +6,7 @@ import dataclasses
 import typing
 
 from ....building_blocks import UseCase
-from ..shared.requests import KINDS, MadeItems, operations_of, place_of, RequestFacts, RequestStore, STATES
+from ..shared.requests import KINDS, MadeItems, counts_by_state, operations_of, place_of, RequestFacts, RequestStore
 from ..shared.actions import make_action
 
 #: The word on a request's button for each operation.
@@ -46,7 +46,7 @@ class ListRequestsUseCase(ListRequestsInputPort):
                              story=request.get("story", ""), epic=request.get("epic", ""),
                              path=self._store.shown(request),
                              operations=[dict(name=o, label=OPERATION_LABELS[o]) for o in operations_of(request["state"])]))
-        counted = {s: sum(r["state"] == s for r in rows) for s in STATES}
+        counted = counts_by_state(rows)
         return dict(requests=rows, counts=counted,
                     counts_text=", ".join(f"{n} {'asking' if s == 'waiting' else s}" for s, n in counted.items() if n),
                     kinds=[dict(kind=k.name, keys=list(k.keys), words=k.words, option=k.option, about=k.about)
@@ -76,7 +76,7 @@ def wish_entry(request: RequestFacts, drafts: typing.List[typing.Dict[str, str]]
                 else "")) if first else "wrote nothing new"
     else:
         text = {"queued": "waits its turn", "running": "writing",
-                "waiting": f"asks you back — answer it on {place_of(request['id'])}"}.get(state) \
+                "waiting": "asks you back — answer it in its thread"}.get(state) \
             or " ".join(str(request.get("error") or "failed").split())[:160]
     release = [make_action(lambda word: True, skill=f"/factory-backlog release {d['id']}", label="release",
                            primary=True) for d in drafts[:1]]

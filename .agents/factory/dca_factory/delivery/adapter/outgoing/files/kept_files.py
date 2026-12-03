@@ -3,16 +3,20 @@ existed before the story and how they changed since, the plan's changed tests.""
 
 from __future__ import annotations
 
+from .....sharedkernel.adapter.outgoing.platform.files import read_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
+from .....sharedkernel.adapter.outgoing.platform.processes import child_environment, run, run_raw
 from ....domain.model.stage import Role
 from ..pipeline.stage_rows import stage_of
 
-import calendar
 import contextlib
 import os
 import re
-import time
 import typing
-from .story_layout import file_digest
+from .red_ledger_files import moved_tests, red_record
+from ....domain.model.test_identity import RedRecord
+from .change_sets import change_set, windows_change
+from .snapshots import take_tree
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir
 from ..git.repository import git
 from .decision_record_files import NOTHING
@@ -20,13 +24,12 @@ from .....sharedkernel.adapter.outgoing.markdown.sections import section_of
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
 from .design_files import ASSERTION_STATEMENT
 import shutil
-import subprocess
 import tempfile
 from .owned_files import run_owned
 from .delivery_files import TEST_DIR, TEST_FILE
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from ..pipeline.stage_rows import all_stages
-from .decision_record_files import answered_decisions
+from .decision_record_files import reaching
 from .run_marks import last_ended
 from .test_files import read_mapping
 from .test_files import locate_tests
@@ -51,17 +54,9 @@ def row_cells(line: str) -> typing.List[str]:
     return [cell.strip() for cell in line.strip("|").split("|")]
 
 
-def unproven_tests(cwd: str, located: typing.Dict[str, str], digests: typing.Dict[str, typing.Optional[str]]
-                   ) -> typing.List[str]:
-    """`<selector> (<file>)` for each test whose file is no longer the version its red proof was taken against."""
-    moved: typing.List[str] = []
-    for selector, digest in sorted(digests.items()):
-        test_file = located.get(selector)
-        if not digest or not test_file or not os.path.isfile(os.path.join(cwd, test_file)):
-            continue
-        if file_digest(os.path.join(cwd, test_file)) != digest:
-            moved.append(f"{selector} ({test_file})")
-    return moved
+def unproven_tests(cwd: str, located: typing.Dict[str, str], record: RedRecord) -> typing.List[str]:
+    """`<selector> (<file>)` for each test whose file is in no version its red proofs were taken against."""
+    return [f"{selector} ({located[selector]})" for selector in moved_tests(cwd, record, located)]
 
 
 #: The tree at the test gate's pass (WP-151 A): the production code as the test stage left it — stubs that refuse to
@@ -77,35 +72,8 @@ def red_tree(runs: str, story_id: str) -> typing.Optional[str]:
 
 
 def tidy_moves(cwd: str, runs: str, story_id: str, located: typing.Dict[str, str]) -> typing.List[str]:
-    """The mapped tests whose file changed since the test stage saw them fail, by selector."""
-    return [selector for selector, digest in sorted(read_red_digests(runs, story_id).items())
-            if digest and located.get(selector) and os.path.isfile(os.path.join(cwd, located[selector]))
-            and file_digest(os.path.join(cwd, located[selector])) != digest]
-
-
-#: Which selectors the test stage saw fail. Kept as a file next to the round counter for the same
-#: reason: the build gate must not take a stage's word that a test was red once.
-def red_ledger_path(runs: str, story: str) -> typing.Optional[str]:
-    if not runs or not story:
-        return None
-    return os.path.join(evidence_dir(runs, story), ".tests-red")
-
-
-def read_red_digests(runs: str, story: str) -> typing.Dict[str, typing.Optional[str]]:
-    """{selector: sha256 of its test file when it was recorded red, or None for an older ledger}.
-
-    A red proof is a proof about one version of a test. The digest binds it to that version, so a
-    test weakened after it was seen failing no longer carries the proof into the build gate."""
-    path = red_ledger_path(runs, story)
-    if not path or not os.path.isfile(path):
-        return {}
-    digests: typing.Dict[str, typing.Optional[str]] = {}
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            selector, _, digest = line.strip().partition("\t")
-            if selector:
-                digests[selector] = digest.strip() or None
-    return digests
+    """The mapped tests whose file changed since the test stage saw them fail — in no version the ledger proves."""
+    return moved_tests(cwd, red_record(runs, story_id), located)
 
 
 def human_line(text: str) -> bool:
@@ -126,7 +94,7 @@ def changed_tests_in_plan(runs: str, story_id: str) -> typing.Dict[str, str]:
             continue
         name = cells[0].strip("`").strip()
         if name.lower() not in NOTHING:
-            rows[bare_path(name).replace(os.sep, "/")] = cells[-1]
+            rows[posix(bare_path(name))] = cells[-1]
     return rows
 
 
@@ -240,26 +208,177 @@ def assertions_kept(before: str, now: str, renames: typing.Optional[typing.Mappi
     expected value. A changed arrangement (a constructor that gained a field, a renamed local) passes; a changed
     expectation, a removed assertion or a weaker matcher does not. `renames` rewrites the old statements' names
     first — a type or a method the story renamed, never a literal."""
+    left = unmatched_assertions(before, now, renames)
+    return left is not None and not left
+
+
+def asserting(text: str) -> typing.List[typing.List[str]]:
+    """The assertion statements of a test source, each as its tokens."""
+    return [tokens for tokens in statements(text) if ASSERTION_STATEMENT.search(" ".join(tokens))]
+
+
+def within(small: typing.Sequence[str], large: typing.Sequence[str]) -> bool:
+    """Whether every token of `small` appears in `large`, in order — more arguments, never fewer."""
+    rest = iter(large)
+    return all(any(token == other for other in rest) for token in small)
+
+
+def unmatched_assertions(before: str, now: str, renames: typing.Optional[typing.Mapping[str, str]] = None
+                         ) -> typing.Optional[typing.List[typing.List[str]]]:
+    """The old assertion statements the new version does not make, one to one, after `renames` — None where the old
+    test made no assertion at all."""
     renames = renames or {}
-    old = [[renames.get(token, token) for token in tokens] for tokens in statements(before)
-           if ASSERTION_STATEMENT.search(" ".join(tokens))]
-    new = [tokens for tokens in statements(now) if ASSERTION_STATEMENT.search(" ".join(tokens))]
+    old = [[renames.get(token, token) for token in tokens] for tokens in asserting(before)]
     if not old:
-        return False
-    def within(small: typing.List[str], large: typing.List[str]) -> bool:
-        rest = iter(large)
-        return all(any(token == other for other in rest) for token in small)
+        return None
+    new = asserting(now)
     used: typing.Set[int] = set()
+    left = []
     for tokens in old:
         match = next((i for i, candidate in enumerate(new) if i not in used and within(tokens, candidate)), None)
         if match is None:
-            return False
-        used.add(match)
-    return True
+            left.append(tokens)
+        else:
+            used.add(match)
+    return left
+
+
+#: A line that declares a type, with its name.
+TYPE_DECLARATION = re.compile(r"\b(?:class|record|enum|interface|struct|object|trait)\s+([A-Za-z_]\w*)")
+#: A line that declares a method: a type or a keyword word before `<name>(`.
+METHOD_DECLARATION = re.compile(r"(?:^|[\s(])([A-Za-z_][\w<>\[\],.?]*)\s+([A-Za-z_]\w*)\s*(?:<[^>()]*>)?\s*\(")
+#: Words before `(` that open a block, never a method.
+CONTROL = frozenset(("if", "for", "foreach", "while", "switch", "catch", "using", "lock", "when", "fixed", "elif",
+                     "with", "except", "return", "sizeof", "typeof", "nameof"))
+
+
+class Held(typing.NamedTuple):
+    """An assertion statement and the type and method around it — the nearest declarations above it."""
+
+    type: str
+    method: str
+    tokens: typing.List[str]
+
+
+def held_assertions(text: str) -> typing.List[Held]:
+    """Each assertion statement of a test source with the type and the method that hold it."""
+    chunks: typing.List[typing.Tuple[str, str, typing.List[str]]] = []
+    kind, method, lines = "", "", []  # type: str, str, typing.List[str]
+    for line in text.splitlines():
+        stripped = line.strip()
+        declared_type = TYPE_DECLARATION.search(stripped)
+        declared = METHOD_DECLARATION.search(stripped)
+        name = declared.group(2) if declared is not None and declared.group(1) not in NOT_A_TYPE \
+            and declared.group(1) not in CONTROL and declared.group(2) not in CONTROL \
+            and not ASSERTION_STATEMENT.fullmatch(declared.group(2)) else ""
+        if declared_type or name:
+            chunks.append((kind, method, lines))
+            lines = []
+            if declared_type:
+                kind, method = declared_type.group(1), ""
+            if name:
+                method = name
+        lines.append(line)
+    chunks.append((kind, method, lines))
+    return [Held(k, m, tokens) for k, m, chunk in chunks for tokens in asserting("\n".join(chunk))]
+
+
+def story_test_files(cwd: str, runs: str, base: typing.Optional[str]) -> typing.Dict[str, str]:
+    """The test files — tests and their support — the story changed or added since its base tree (since HEAD's tree
+    without one), as `change_sets.change_set` reads the tree as it is, with their meaningful text: where an assertion
+    a test no longer makes may have gone."""
+    before = base or (git(cwd, "rev-parse", "HEAD^{tree}")[1].strip() or None)
+    now = take_tree(cwd)
+    change = change_set(cwd, before, now, runs) if before and now else None
+    found: typing.Dict[str, str] = {}
+    for place in (change.present() if change is not None else ()):
+        rel, full = place.value, os.path.join(cwd, place.value)
+        if is_test_path(rel) and os.path.isfile(full):
+            found[rel] = "\n".join(meaningful_lines(read_utf8(full, errors="replace"), rel))
+    return found
+
+
+def moved_to(source: str, before: str, now: typing.Optional[str], destinations: typing.Mapping[str, str],
+             renames: typing.Optional[typing.Mapping[str, str]] = None) -> typing.Optional[typing.List[str]]:
+    """Where the assertions a test no longer makes itself went — the destination files, or None where one is made
+    nowhere. Each missing old assertion statement must be made, unweakened (`within`), in an assertion of another
+    test file the story changed or added; the test must still call it — its new version names the method or the type
+    that holds that assertion — or, for a test file that is gone (`now` None), the destination declares the test
+    that held it under its name. Several sources may meet in one destination statement (a shared helper); within
+    one file the matching stays one to one."""
+    left = unmatched_assertions(before, now or "", renames)
+    if not left:
+        return None
+    renames = renames or {}
+    old_holders = held_assertions(before)
+    own = without_comments(now).splitlines() if now is not None else []
+    calls = set(TOKEN.findall("\n".join(own)))
+
+    def called(name: str) -> bool:
+        # a name the test only declares itself is no call of the destination's
+        return bool(name) and name in calls and not declares(own, name)
+
+    held = {rel: held_assertions(text) for rel, text in destinations.items() if rel != source}
+    found: typing.Set[str] = set()
+    for tokens in left:
+        holder = next((h for h in old_holders if [renames.get(t, t) for t in h.tokens] == tokens), None)
+        test_name = holder.method if holder is not None else ""
+        where = None
+        for rel, statements_there in sorted(held.items()):
+            for candidate in statements_there:
+                if not within(tokens, candidate.tokens):
+                    continue
+                if now is not None:
+                    reached = called(candidate.method) or called(candidate.type)
+                else:
+                    reached = bool(test_name) and declares(destinations[rel].splitlines(), test_name)
+                if reached:
+                    where = rel
+                    break
+            if where:
+                break
+        if where is None:
+            return None
+        found.add(where)
+    return sorted(found)
+
+
+def tree_test_files(cwd: str) -> typing.Dict[str, str]:
+    """Every test file of the working tree — tracked or new, tests and their support — with its meaningful text:
+    where a duplicate a test dropped may still be made."""
+    _code, tracked = git(cwd, "ls-files", "--cached", "--others", "--exclude-standard")
+    found: typing.Dict[str, str] = {}
+    for rel in sorted(set(tracked.splitlines())):
+        full = os.path.join(cwd, rel)
+        if rel and is_test_path(rel) and os.path.isfile(full):
+            found[rel] = "\n".join(meaningful_lines(read_utf8(full, errors="replace"), rel))
+    return found
+
+
+def still_made(source: str, before: str, now: typing.Optional[str], others: typing.Mapping[str, str],
+               renames: typing.Optional[typing.Mapping[str, str]] = None) -> typing.Optional[typing.List[str]]:
+    """Where the assertions a test dropped are still made — a duplicate gone, not an assertion: each old assertion
+    statement the new version no longer makes one to one is made, unweakened (`within`), by an assertion of the new
+    version itself or of another test file of the tree. The places (the source itself where a copy beside it
+    holds it), or None where one is made nowhere — or the test dropped none."""
+    left = unmatched_assertions(before, now or "", renames)
+    if not left:
+        return None
+    held = {rel: asserting(text) for rel, text in others.items() if rel != source}
+    if now is not None:
+        held[source] = asserting(now)
+    found: typing.Set[str] = set()
+    for tokens in left:
+        where = next((rel for rel, statements_there in sorted(held.items())
+                      if any(within(tokens, candidate) for candidate in statements_there)), None)
+        if where is None:
+            return None
+        found.add(where)
+    return sorted(found)
 
 
 #: A string literal of a test source.
-STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+STRING =re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 #: A stable marker a locator names: the value of a `data-test`, `data-testid` or `data-test-id` attribute.
 MARKER = re.compile(r"data-test(?:-?id)?\s*=\s*\\?[\"']?([\w.:-]+)")
 
@@ -360,38 +479,12 @@ def switched_off(before: typing.List[str], now: typing.List[str]) -> bool:
     return count(now) > count(before)
 
 
-def stage_windows(runs: str, story_id: str) -> typing.List[typing.Tuple[int, float]]:
-    """(start, end) of every stage window in the story's journal, as epoch seconds; an open one ends now."""
-    journal = os.path.join(evidence_dir(runs, story_id), "journal.tsv")
-    windows: typing.List[typing.Tuple[int, float]] = []
-    open_: typing.Dict[str, int] = {}
-    if not os.path.isfile(journal):
-        return windows
-    def stamp(text: str) -> int:
-        return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
-    for line in read_text(journal).splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3 or parts[1] not in ("stage-start", "stage-end"):
-            continue
-        with contextlib.suppress(ValueError):
-            if parts[1] == "stage-start":
-                open_[parts[2]] = stamp(parts[0])
-            elif parts[2] in open_:
-                windows.append((open_.pop(parts[2]), stamp(parts[0])))
-    windows += [(start, time.time()) for start in open_.values()]
-    return windows
-
-
-def committed_by_a_stage(cwd: str, runs: str, story_id: str, rel: str) -> bool:
-    """Whether a commit that changed `rel` was made inside one of the story's stage windows. A stage commits
-    nothing; a commit in its window is the stage's change, and the story is held to it like any other."""
-    windows = stage_windows(runs, story_id)
-    if not windows:
-        return False
-    code, out = git(cwd, "log", "--format=%ct", "-n", "50", "--", rel)
-    if code:
-        return False
-    return any(start - 1 <= int(t) <= end + 1 for t in out.split() if t.isdigit() for start, end in windows)
+def changed_by_a_window(cwd: str, runs: str, story_id: str, rel: str) -> bool:
+    """Whether a window of the story changed `rel` — committed or not, the window's trees say it (`windows_change`).
+    A stage commits nothing; a commit in its window is the stage's change, and the story is held to it like any
+    other."""
+    made = windows_change(cwd, runs, story_id)
+    return made is not None and any(place.value == rel for place in made.touched())
 
 
 # A story may add tests and add cases to a test file; it may not change what a test that existed
@@ -402,7 +495,7 @@ TESTS_BASELINE = ".tests-baseline"
 
 def is_test_path(path: str) -> bool:
     """A test file by its name, or any file below a test folder — the support a test uses beside the tests."""
-    parts = path.replace("\\", "/").split("/")
+    parts = posix(path).split("/")
     return bool(TEST_FILE.search(parts[-1])) or any(TEST_DIR.search(part) for part in parts[:-1])
 
 
@@ -413,15 +506,14 @@ def red_tree_copy(cwd: str, runs: str, tree: str) -> typing.Iterator[str]:
     scratch = tempfile.mkdtemp(prefix="dca-reproof-")
     try:
         copy = os.path.join(scratch, "tree")
-        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(scratch, "index"))
+        env = child_environment({"GIT_INDEX_FILE": os.path.join(scratch, "index")})
         for args in (["read-tree", tree], ["checkout-index", "-a", "-f", f"--prefix={copy}/"]):
-            done = subprocess.run(["git"] + args, cwd=cwd, env=env, capture_output=True, text=True)
-            if done.returncode != 0:
-                raise GateError(f"the red tree {tree[:12]} cannot be read back: {(done.stderr or '').strip()[:200]}")
-        listed = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", tree], cwd=cwd, capture_output=True)
-        now = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=cwd,
-                             capture_output=True)
-        names = {n for out in (listed.stdout, now.stdout) for n in out.decode("utf-8", "replace").split("\0") if n}
+            done = run(["git"] + args, cwd, env=env)
+            if done.code != 0:
+                raise GateError(f"the red tree {tree[:12]} cannot be read back: {done.err.strip()[:200]}")
+        listed = run_raw(["git", "ls-tree", "-r", "-z", "--name-only", tree], cwd)
+        now = run_raw(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd)
+        names = {n for out in (listed.out, now.out) for n in out.decode("utf-8", "replace").split("\0") if n}
         for name in sorted(n for n in names if is_test_path(n) and not run_owned(n, runs)):
             source, target = os.path.join(cwd, name), os.path.join(copy, name)
             if os.path.isfile(source):
@@ -434,43 +526,19 @@ def red_tree_copy(cwd: str, runs: str, tree: str) -> typing.Iterator[str]:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def write_red_ledger(runs: typing.Optional[str], story: typing.Optional[str], selectors: typing.Collection[str],
-                     located: typing.Optional[typing.Mapping[str, typing.Optional[str]]] = None, cwd: str = ".",
-                     kept: typing.Optional[typing.Mapping[str, typing.Optional[str]]] = None) -> None:
-    """The red record: every selector seen red now, bound to its test file's digest — and, in `kept`, the
-    entries an earlier run made that this run could neither confirm nor replace (a strengthened test whose
-    break is still missing keeps its old proof, so the next run can prove the new version instead of
-    treating a test it once saw red as one it never did)."""
-    path = red_ledger_path(runs or "", story or "")
-    if not path:
-        return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    lines = []
-    for selector in sorted(set(selectors) | set(kept or {})):
-        if selector not in selectors:
-            digest = (kept or {}).get(selector)
-            lines.append(f"{selector}\t{digest}" if digest else selector)
-            continue
-        test_file = (located or {}).get(selector)
-        full = os.path.join(cwd, test_file) if test_file else None
-        lines.append(f"{selector}\t{file_digest(full)}" if full and os.path.isfile(full) else selector)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + ("\n" if lines else ""))
-
-
 def stale_red_proof(cwd: str, runs: str, story: str, start: typing.Optional[str] = None) -> typing.List[str]:
     """The tests whose red proof the build and tidy gates would refuse (`red-proof`), read without running anything:
     each mapped test whose file changed after the test stage saw it fail — by a merge of the main line into the story,
     most often — and no answered decision of stage `test` changed what it expects. Empty without a red record."""
-    digests = read_red_digests(runs, story)
-    if not digests or all(d is None for d in digests.values()):
+    record = red_record(runs, story)
+    if not record.entries or not any(e.digest is not None for e in record.entries):
         return []
     try:
         _path, mapping = read_mapping(runs, story)
     except GateError:
         return []
-    moved = unproven_tests(cwd, locate_tests(cwd, mapping)[0] if mapping else {}, digests)
-    if moved and answered_decisions(cwd, story, "test"):
+    moved = unproven_tests(cwd, locate_tests(cwd, mapping)[0] if mapping else {}, record)
+    if moved and reaching(story, stage_of(Role.TESTS), cwd=cwd):
         excuse = ProofExcuse.DECIDED
     # A tidy that runs again moved the tests itself: its gate re-proves them on the red tree (WP-151 A).
     elif start == stage_of(Role.TIDIES) and red_tree(runs, story) and last_ended(

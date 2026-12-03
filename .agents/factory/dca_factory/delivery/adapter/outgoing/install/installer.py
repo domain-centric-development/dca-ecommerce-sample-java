@@ -5,20 +5,23 @@ process (<cli>), as the runner it was once asked as a process."""
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 import typing
 
 from ....application.shared.pipeline_install import (
-    InstallStopped, PipelineInstall, ProfileOutcome, Proposal, SkillMode, Stop)
+    InstallManifest, InstallStopped, PipelineInstall, Placement, ProfileOutcome, Proposal, SkillMode, Stop)
+from ..files.install_manifest import folder_key, read_manifest
 from ..files.pipeline_digest import STAMP
-from ..stack.commands import posix_shell
+from ..files.skill_rules import folder_rules
+from .....sharedkernel.adapter.outgoing.platform.files import open_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
+from .....sharedkernel.adapter.outgoing.platform.processes import child_environment, posix_shell, run
 from . import presets as detection
 from .project_files import GATE, agents_block, claude_permissions, copy_pipeline, hooks_path, project_ignores
-from .skill_folders import (InstallFailed, SkillFolder, can_symlink, makedirs, must, prune_renamed_copies,
-                            skills_mode, warn, write_skill_ignores)
-from .sources import (GATE_IN_SKILLS, RENAMED_KEYS, RENAMED_SKILLS, gate_field, inside, later, method_skill_names,
-                      plugin_skills, presets_dir, source_kind)
+from .skill_folders import (InstallFailed, SkillFolder, can_symlink, makedirs, manifest_field, manifest_names, must,
+                            prune_renamed_copies, skills_mode, warn, write_skill_ignores)
+from .sources import (GATE_IN_SKILLS, RENAMED_KEYS, RENAMED_SKILLS, gate_field, inside, later, method_skill_folders,
+                      method_skill_names, plugin_skills, presets_dir, source_kind)
 
 PROFILE = "dca-factory.profile.yaml"          # at the project root: the person's, committed; the one fixed path
 
@@ -36,7 +39,7 @@ class ToolFolder(typing.NamedTuple):
 def stamped(field: str) -> str:
     """A line of the installed stamp, "" without it."""
     try:
-        with open(STAMP, encoding="utf-8") as handle:
+        with open_utf8(STAMP) as handle:
             for line in handle:
                 if line.startswith(f"{field}:"):
                     return line.split(":", 1)[1].strip()
@@ -102,7 +105,11 @@ class PipelineInstaller(PipelineInstall):
 
     def presets(self, folder: typing.Optional[str], mode: str, *rest: str) -> int:
         names = method_skill_names(folder or "", self.own, self.tool_dirs())
-        return detection.run(detection.Detection(folder or "", self.python, detection.conventions_file(), names),
+        # Which of them are rule sets is read from their files — a skill that names rules `{#<skill>/<slug>}` —, never
+        # from a list of names here.
+        rules = {name for found in method_skill_folders(folder or "", self.own, self.tool_dirs())
+                 for name in folder_rules(found)}
+        return detection.run(detection.Detection(folder or "", self.python, detection.conventions_file(), names, rules),
                              mode, rest)
 
     def skill_folder(self, folder: str, source: str, adopt: typing.Sequence[str] = ()) -> SkillFolder:
@@ -158,12 +165,13 @@ class PipelineInstaller(PipelineInstall):
 
     def hand_over(self, runner: str, mode: typing.Optional[SkillMode], adopt: typing.Sequence[str], source: str) -> int:
         # forward slashes: the paths as bash reads them on every platform (`C:/…` under Git Bash)
-        argv = [posix_shell() or "bash", runner.replace(os.sep, "/"), "update", "--from", source.replace(os.sep, "/")]
+        argv = [posix_shell() or "bash", posix(runner), "update", "--from", posix(source)]
         argv += ["--copy"] if mode is SkillMode.COPY else ["--link"] if mode is SkillMode.LINK else []
         argv += ["--adopt", " ".join(adopt)] if adopt else []
         sys.stdout.flush()
         sys.stderr.flush()
-        return subprocess.run(argv, env=dict(os.environ, FACTORY_UPDATE_HANDED="1")).returncode
+        return run(argv, env=child_environment({"FACTORY_UPDATE_HANDED": "1"}), stdout="inherit",
+                   stderr="inherit").code
 
     def tool_folders(self, tool: str) -> typing.Optional[typing.List[str]]:
         if tool == "all":
@@ -211,7 +219,11 @@ class PipelineInstaller(PipelineInstall):
         try:
             step()
         except InstallFailed as failed:
-            warn(f"factory: could not {failed.what} — install aborted, the project is unchanged from here on.")
+            if failed.changed:
+                warn(f"factory: could not {failed.what} — install aborted after replacing {', '.join(failed.changed)}; "
+                     "nothing else changes.")
+            else:
+                warn(f"factory: could not {failed.what} — install aborted, the project is unchanged from here on.")
             raise InstallStopped(Stop.FAILED)
 
     def fill(self, folder: str, source: str, mode: SkillMode, reason: str, adopt: typing.Sequence[str]) -> None:
@@ -234,7 +246,7 @@ class PipelineInstaller(PipelineInstall):
 
     def refresh_carriers(self, folder: str, source: str, mode: SkillMode) -> None:
         if os.path.isdir(folder) and not os.path.islink(folder):
-            self.skill_folder(folder, source).refresh_carriers(mode is SkillMode.COPY)
+            self.must_do(lambda: self.skill_folder(folder, source).refresh_carriers(mode is SkillMode.COPY))
 
     def write_ignores(self, folder: str, mode: SkillMode) -> None:
         write_skill_ignores(folder, mode.value)
@@ -296,11 +308,24 @@ class PipelineInstaller(PipelineInstall):
     def installed(self) -> bool:
         return os.path.isfile(GATE) and os.path.isfile(".agents/factory/factory.sh")
 
-    def stamp(self) -> typing.Tuple[str, str]:
-        return stamped("version"), stamped("contract")
+    def manifest(self) -> InstallManifest:
+        manifest = read_manifest()
+        if manifest.placements:
+            return manifest
+        # An install from before the manifest's `skills:` lines: its placements read once from the tools' folders —
+        # the list a folder kept, else what it holds; the update writes them into the manifest.
+        for folder in self.tool_dirs():
+            mode = skills_mode(folder)
+            if mode in ("link", "copy"):
+                manifest = manifest.placed(Placement(folder_key(folder), SkillMode(mode),
+                                                     manifest_field(folder, "source") or "checkout",
+                                                     tuple(manifest_names(folder))))
+        return manifest
 
     def version_of(self, source: typing.Optional[str]) -> str:
-        return gate_field(os.path.join(source, GATE_IN_SKILLS) if source else GATE, "VERSION") or ""
+        if source is None:
+            return read_manifest().version or gate_field(GATE, "VERSION") or ""
+        return gate_field(os.path.join(source, GATE_IN_SKILLS), "VERSION") or ""
 
     def tool_source(self, named: typing.Optional[str]) -> typing.Optional[str]:
         source = named or self.own
@@ -325,15 +350,18 @@ class PipelineInstaller(PipelineInstall):
                 found.append(f"{key}: {value} → {new_key}: {new_value}")
         return found
 
-    def updated(self, before: typing.Tuple[str, str], source: str) -> None:
+    def updated(self, before: InstallManifest, source: str) -> None:
         renames = self.profile_renames()
         if renames:
             warn("factory: the profile names skills by their old names — the update writes nothing into it; change:")
             for rename in renames:
                 warn(f"factory:   {rename}")
-        after, after_contract = gate_field(GATE, "VERSION") or "", gate_field(GATE, "CONTRACT") or ""
-        print(f"factory: updated {before[0] or 'an unstamped install'} → {after} (file contract {before[1] or '?'} → "
-              f"{after_contract}) from {source}")
+        manifest = read_manifest()
+        after_contract = manifest.contract
+        print(f"factory: updated {before.version or 'an unstamped install'} → {manifest.version} (file contract "
+              f"{before.contract or '?'} → {after_contract}) from {source}")
+        for line in before.diff(manifest):
+            print(f"factory:   {line}")
         # When each story and epic was written orders the backlog, newest first: filled once from git where it is
         # missing, never over a value there.
         _code, out, err = self.cli(["--backfill-created"], True)
@@ -386,7 +414,7 @@ class PipelineInstaller(PipelineInstall):
             return ProfileOutcome.LACKS
         code = self.presets(folder, "check", PROFILE, *(["brief"] if brief else []))
         if not brief:
-            self.unclassed_hint(gate_field(GATE, "CONTRACT") or "")
+            self.unclassed_hint(read_manifest().contract or gate_field(GATE, "CONTRACT") or "")
         return ProfileOutcome.HOLDS if code == 0 else ProfileOutcome.LACKS
 
     def write_detected(self, key: typing.Optional[str]) -> ProfileOutcome:
@@ -403,7 +431,7 @@ class PipelineInstaller(PipelineInstall):
         # The presets and the carriers come from the pipeline found beside the project — the newest one, which can be
         # an older plugin-cache entry than the copy this project runs: its carriers would replace the project's newer
         # ones. An older source is refused; the one the installed copy came from is named with FACTORY_PLUGIN_DIR.
-        have = gate_field(GATE, "VERSION") or ""
+        have = self.version_of(None)
         gate_there = os.path.join(folder, "..", "..", "scripts", "story-gate.py")
         offered = (gate_field(gate_there, "VERSION") or "") if os.path.isfile(gate_there) else ""
         if have and offered and have != offered and later(have, offered) == have:
@@ -425,7 +453,7 @@ class PipelineInstaller(PipelineInstall):
                     continue
                 mode = skills_mode(target)
                 if entry.plugins or mode == "copy":
-                    self.skill_folder(target, source).refresh_carriers(mode == "copy")
+                    self.must_do(lambda: self.skill_folder(target, source).refresh_carriers(mode == "copy"))
         if os.path.isdir(".claude"):
             self.allow_commands()
         return ProfileOutcome.HOLDS

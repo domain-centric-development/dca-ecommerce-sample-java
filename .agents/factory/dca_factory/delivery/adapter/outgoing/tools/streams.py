@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from ..pipeline.stage_rows import stage_order
 from .....sharedkernel.adapter.outgoing.profile.profile_files import read_profile, resolve_profile
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import MarkdownError as GateError, read_text
+from .....sharedkernel.adapter.outgoing.platform.files import open_utf8, read_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
 from ....application.status.texts import parse_time
 from ....domain.model.usage import USAGE_FIELDS
 
@@ -125,8 +127,7 @@ def parse_usage(fmt: str, path: str) -> Read:
     """({model, input, cache_read, cache_write, output, cost} or None, the final message text) — the reader of the
     format answers."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            raw = handle.read()
+        raw = read_utf8(path, errors="replace")
     except OSError:
         return None, ""
     reader = READERS.get(fmt)
@@ -182,7 +183,7 @@ def session_usage(kind: str, paths: typing.Iterable[str], start: typing.Optional
         per_message: typing.Dict[typing.Any, typing.Dict[str, int]] = {}
         for path in paths:
             try:
-                handle = open(path, encoding="utf-8", errors="replace")
+                handle = open_utf8(path, errors="replace")
             except OSError:
                 continue
             with handle:
@@ -218,7 +219,7 @@ def session_usage(kind: str, paths: typing.Iterable[str], start: typing.Optional
         models = set()
         for path in paths:
             try:
-                handle = open(path, encoding="utf-8", errors="replace")
+                handle = open_utf8(path, errors="replace")
             except OSError:
                 continue
             with handle:
@@ -277,7 +278,11 @@ def log_kind(path: str) -> str:
 #: Work on a story outside its stages: writing it (the backlog skill) and answering its questions (the
 #: decisions skill). Measured like a stage — a window over the session log — but it is not a stage: it
 #: claims no checkout and makes no story "running", so a runner working another story is not held up.
-WINDOWS = ("backlog", "decisions")
+WINDOWS = ("backlog", "decisions", "backlog-review")
+
+#: The readers that review a story while it is written (WP-230) open their brief with this mark, so their subagent
+#: logs can be told apart inside the `backlog` window and booked as `backlog-review`.
+READER_MARK = "factory-reader:"
 
 
 def usage_lines(fmt: str, path: str, model: typing.Optional[str] = None) -> typing.List[str]:
@@ -459,7 +464,7 @@ FOLLOW_ARGS = ("file_path", "notebook_path", "pattern", "command", "skill", "url
 
 def _short(text: typing.Any, width: int = 110) -> str:
     text = " ".join(str(text).split())
-    here = os.getcwd() + os.sep
+    here = os.path.join(os.getcwd(), "")
     text = text.replace(here, "")                     # a path inside the project, as the project names it
     return text if len(text) <= width else text[: width - 1] + "…"
 
@@ -620,7 +625,7 @@ class ClaudeReader(Reader):
         return os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
     def owns_log(self, path: str) -> bool:
-        return "/.claude/" in path.replace(os.sep, "/") or bool(os.environ.get("CLAUDE_CONFIG_DIR")) \
+        return "/.claude/" in posix(path) or bool(os.environ.get("CLAUDE_CONFIG_DIR")) \
             and os.path.abspath(path).startswith(os.path.abspath(os.environ["CLAUDE_CONFIG_DIR"]))
 
     def session_usage(self, paths: typing.Iterable[str], start: typing.Optional[datetime] = None,
@@ -684,7 +689,7 @@ class CodexReader(Reader):
         return os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
 
     def owns_log(self, path: str) -> bool:
-        return "/.codex/" in path.replace(os.sep, "/")
+        return "/.codex/" in posix(path)
 
     def session_usage(self, paths: typing.Iterable[str], start: typing.Optional[datetime] = None,
                       end: typing.Optional[datetime] = None) -> typing.Optional[Json]:
@@ -775,6 +780,22 @@ def stream_limit(path: str, fmt: typing.Optional[str] = None) -> typing.Optional
     except (OSError, GateError):
         return None
     return reader_of(raw, fmt).limit(raw)
+
+
+def stream_session(path: str, keys: typing.Iterable[str]) -> str:
+    """The session one process's output names — the first event that carries one of <keys> (a tool record's
+    `session_key`: Claude's init and result events, Codex's thread.started, every OpenCode event); "" where none."""
+    try:
+        raw = read_text(path)
+    except (OSError, GateError):
+        return ""
+    wanted = [key for key in keys if key]
+    for event in _json_lines(raw):
+        for key in wanted:
+            value = event.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[\w.-]+", value):
+                return value
+    return ""
 
 
 def follow_render(event: Json, denied: typing.AbstractSet[str] = frozenset()) -> typing.List[str]:

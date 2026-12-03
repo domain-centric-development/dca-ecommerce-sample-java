@@ -6,6 +6,7 @@ from __future__ import annotations
 import typing
 
 from ....building_blocks import OutputPort
+from .reread_journal import RereadAsked
 from .run_outcome import GateOutcome, RunOutcome
 
 
@@ -20,12 +21,22 @@ class StageSteps(OutputPort, typing.Protocol):
         """The stage's gate over the story: passed, waits for a person's acceptance, or refused."""
         ...
 
+    def gate_before(self, stage: str, story: str) -> GateOutcome:
+        """The stage's gate before the stage runs, over its inputs alone: the stage's own hand-over is its output, never
+        read here — whatever an earlier pass left of it."""
+        ...
+
     def quiet_gate(self, stage: str, story: str) -> GateOutcome:
         """The gate asked only whether a file already holds — its lines unread."""
         ...
 
+    def reread(self, story: str, digest: str) -> RereadAsked:
+        """The fresh readers asked to read the released story again, its review to name <digest> — a request the
+        factory works before the story runs again; where one was asked on that text already, how it stands."""
+        ...
+
     def stopped_for_human(self, story: str, stage: str) -> RunOutcome:
-        """The records the needs-human section names, said with how to resume: waits for a person where it names
+        """The records the hand-over's `needs_human:` names, said with how to resume: waits for a person where it names
         one, else failed."""
         ...
 
@@ -42,8 +53,8 @@ class StageSteps(OutputPort, typing.Protocol):
         ...
 
     def reviews(self, story: str, dry: bool) -> RunOutcome:
-        """One process per review perspective, at once: ran through, or how the run ends when they may not be
-        dispatched."""
+        """The one review process, against the project's rule sets — the skills with rule ids the stages that write the
+        change carry: ran through, or how the run ends when it may not be dispatched."""
         ...
 
     def verifier(self, story: str, stages: typing.Sequence[str], dry: bool) -> RunOutcome:

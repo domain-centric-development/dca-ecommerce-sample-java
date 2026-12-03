@@ -18,6 +18,10 @@ GENERAL_RULE = re.compile(r"^(?:dca|gate|stage|run)(?:-[a-z0-9]+)+$")
 GENERAL_CODES = ("domain-concept", "domain-boundary", "domain-invariant", "domain-term", "structural", "behavioural",
                  "assumption")
 
+#: The profile's check names the stack template writes — a check of the project's own is not named.
+GENERAL_CHECKS = ("compile", "test", "test.integration", "architecture", "format", "lint", "e2eTest", "types",
+                  "coverage")
+
 TARGET_TITLES = {
     LessonPlace.FACTORY: "The delivery pipeline",
     LessonPlace.RULE_LIBRARY: "The rule suite",
@@ -30,6 +34,7 @@ WHAT = {
     LessonKind.CORRECTION: "A person corrected the same kind of thing at acceptance in {n} stories of one project.",
     LessonKind.ASSUMPTION: "The same assumption was answered the same way in {n} stories of one project.",
     LessonKind.TERM: "A word of the project's language was flagged in {n} stories of one project.",
+    LessonKind.REFUSAL: "A gate refused the same check in {n} stories of one project.",
 }
 
 PROPOSED = {
@@ -64,6 +69,8 @@ class MaintainerIssue(Value):
     stories: Count
     #: the pipeline that saw it: `dca-factory <version>, contract <n>`
     pipeline: Detail
+    #: the gate's own checks, by the names the pipeline gives them — a refusal of one of these is named
+    gate_checks: typing.Tuple[Detail, ...] = ()
 
     def shape(self) -> typing.Tuple[Detail, ...]:
         """The parts of the key that are the factory's own words — never the project's."""
@@ -80,6 +87,18 @@ class MaintainerIssue(Value):
                 said.append(Detail(f"rule: `{what.upper()}`"))
             elif what in GENERAL_CODES:
                 said.append(Detail(f"code: `{what}`"))
+        elif self.kind is LessonKind.FINDING and len(parts) == 4:
+            # a class the judge picked from the pipeline's own lists: target, type, qualifier are its words
+            said.append(Detail(f"perspective: `{parts[0]}`" if parts[0] in GENERAL_PERSPECTIVES
+                               else "perspective: one of the project's own"))
+            said.append(Detail(f"class: `{'/'.join(parts[1:])}`"))
+        elif self.kind is LessonKind.REFUSAL:
+            check, _, rule = self.key.value.partition("/")
+            known = check in GENERAL_CHECKS or Detail(check) in self.gate_checks
+            said.append(Detail(f"check: `{check}`" if known else "check: one of the project's own"))
+            if rule:
+                said.append(Detail(f"rule: `{rule.upper()}`" if GENERAL_RULE.match(rule.lower())
+                                   else "rule: one of the project's own"))
         elif self.kind is LessonKind.CORRECTION and self.key.value in GENERAL_CODES:
             said.append(Detail(f"reason code: `{self.key.value}`"))
         return tuple(said)

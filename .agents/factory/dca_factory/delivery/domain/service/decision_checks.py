@@ -74,13 +74,13 @@ class DecisionChecks(DomainService):
                 continue
             if not hand_over.asks:
                 items.append(DECISIONS.fail(Said(
-                    f"{hand_over.place.value}: `## needs-human` names no `decision: <id>` — the question has to be a "
+                    f"{hand_over.place.value}: its question names no decision record — the question has to be a "
                     f"record under {facts.store.value}/ so an answer has a place to land; without one, nobody was "
                     f"asked.")))
             for wanted in hand_over.asks:
                 if wanted not in known:
                     items.append(DECISIONS.fail(Said(
-                        f"{hand_over.place.value}: `## needs-human` names decision {wanted.value!r}, but "
+                        f"{hand_over.place.value}: `needs_human:` names decision {wanted.value!r}, but "
                         f"{evidence.record_place(story, wanted).value} does not exist or names another story.")))
         # 1b. a stage's question names its kind from the factory's list — counted, so a question asked again and again
         # becomes a lesson
@@ -97,6 +97,18 @@ class DecisionChecks(DomainService):
                     + (f"`tag: {written}` is none of the factory's list" if written else "names no `tag:`")
                     + f" — one word for the kind of question: {QuestionTag.listed().value}. It is counted across "
                       f"stories, never used to answer.")))
+        # 1c. a stage's question names, as the stage to apply its answer, one the story's kind runs: the kind's route
+        # in the stage table is the one answer — no such name is mapped onto another stage
+        for hand_over in facts.hand_overs:
+            for wanted in hand_over.asks or ():
+                asked = by_id.get(wanted)
+                if asked is None or asked.asker is not Asker.STAGE or not asked.waits() \
+                        or asked.content.stage is None or workflow.runs(story.kind, asked.content.stage):
+                    continue
+                items.append(DECISIONS.fail(Said(
+                    f"{evidence.record_place(story, wanted).value}: `stage: {asked.content.stage.value}` — a "
+                    f"{story.kind.value} runs no such stage; name the one that applies the answer: "
+                    f"{' '.join(s.value for s in workflow.route(story.kind))}.")))
         failed_asking = bool(items)
         # 2. every record: open blocks, a draft is still open, answered must be applied by its stage. An acceptance
         # record is the document gate's own question; that gate reads it.
@@ -108,12 +120,12 @@ class DecisionChecks(DomainService):
             where = evidence.record_place(story, record.id).value
             named = stage.value if stage else ""
             if record.state is DecisionState.OPEN:
-                items.append(DECISIONS.fail(Said(
+                items.append(DECISIONS.asks(Said(
                     f"{rid} is open — {record.content.question.value!r} (asked by stage {named or '?'}). Answer it in {where} "
                     f"under `## Answer` with `answer:`, `by:` and `at:`; the story waits until then.")))
             elif record.state is DecisionState.DRAFT:
                 missing = ", ".join(f"`{f.value}:`" for f in record.content.missing)
-                items.append(DECISIONS.fail(Said(
+                items.append(DECISIONS.asks(Said(
                     f"{rid} has an `## Answer` that is not confirmed — {missing} missing in {where}. A draft unblocks "
                     f"nothing; the person deciding signs it with a name and a time.")))
             elif record.state is DecisionState.ANSWERED and stage == integrate:
@@ -127,9 +139,8 @@ class DecisionChecks(DomainService):
                                                      f"applies it; its gate stamps it.")))
             elif record.state is DecisionState.ANSWERED:
                 written_by = texts.get(stage) if stage else None
-                text = written_by.text.value if written_by else None
-                still_asking = written_by is not None and record.id in (written_by.asks or ())
-                unapplied = text is None or still_asking or rid not in text
+                still_asking = written_by is not None and written_by.block.still_asks(record.id)
+                unapplied = written_by is None or still_asking or not written_by.block.cites(record.id)
                 # Before the plan stage runs, an answer it has to apply is its input — also one a judge's story
                 # conflict routed here, which the plan written before the conflict cannot cite yet.
                 if gating == plans and stage == plans and unapplied:
@@ -142,15 +153,15 @@ class DecisionChecks(DomainService):
                     items.append(DECISIONS.note(Said(
                         f"{rid} is answered ({record.answer_said().value}) — stage {named} comes after {gating.value} and "
                         f"applies it; its gate checks that it did.")))
-                elif text is None or still_asking:
+                elif written_by is None or still_asking:
                     items.append(DECISIONS.fail(Said(
                         f"{rid} is answered ({record.answer_said().value}), but stage {named or '?'} has not run with it yet — "
-                        f"re-run that stage (`--from {named}`); it applies the answer and cites `decision: {rid}`.")))
-                elif rid not in text:
-                    where_cited = written_by.place.value if written_by else "?"
+                        f"re-run that stage (`--from {named}`); it applies the answer and lists {rid} under `applied:`.")))
+                elif not written_by.block.cites(record.id):
                     items.append(DECISIONS.fail(Said(
-                        f"{rid} is answered and stage {named} ran again, but {where_cited} does not cite {rid} — say "
-                        f"where the answer landed, so the record can be stamped applied.")))
+                        f"{rid} is answered and stage {named} ran again, but {written_by.place.value} does not list "
+                        f"{rid} under `applied:` in its block — list it there and say where the answer landed, so the "
+                        f"record can be stamped applied.")))
                 elif stage is not None:
                     items.append(Applying(record.id, stage, record.answer_said(), Place(where)))
             else:
@@ -176,6 +187,6 @@ class DecisionChecks(DomainService):
             return (MINOR_QUESTION.fail(Said(
                 "a question in a round about what the judge ranked minor only — " + ", ".join(sorted(wrong))
                 + ": a minor blocks nothing and is no person's question now. Delete the record, drop the "
-                  "`## needs-human` section, repair what the round is about, and name the minor in your file — it "
+                  "id from `needs_human:`, repair what the round is about, and name the minor in your file — it "
                   "stays in the findings and is shown at the acceptance.")),)
         return (MINOR_QUESTION.ok(Said("no question of the round asks about a minor alone")),)

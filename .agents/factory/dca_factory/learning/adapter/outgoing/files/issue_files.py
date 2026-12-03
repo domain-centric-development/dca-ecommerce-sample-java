@@ -9,6 +9,7 @@ import typing
 
 from .....delivery.api import learning as delivery
 from .....sharedkernel.adapter.outgoing.profile.profile_files import runs_top, shown
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
 from ....application.shared.lesson_issues import AnsweredLesson, LessonIssues
 from ....domain.model.lesson import LessonKind, LessonPlace, SignalKey
 from ....domain.model.maintainer_issue import MaintainerIssue
@@ -40,12 +41,14 @@ class LessonIssueFiles(LessonIssues):
     def pipeline(self) -> Detail:
         return Detail(delivery.pipeline())
 
+    def gate_checks(self) -> typing.Tuple[Detail, ...]:
+        return tuple(Detail(name) for name in delivery.gate_checks())
+
     def write(self, record: RecordId, issue: MaintainerIssue, text: Detail) -> str:
         name = f"{issue.target.place.value}-{issue.kind.value}-" \
             + hashlib.sha256(record.value.encode("utf-8")).hexdigest()[:10]
         folder = os.path.join(self._cwd, runs_top(), ISSUES)
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, name + ".md")
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text.value)
+        write_utf8(path, text.value)
         return shown(path)

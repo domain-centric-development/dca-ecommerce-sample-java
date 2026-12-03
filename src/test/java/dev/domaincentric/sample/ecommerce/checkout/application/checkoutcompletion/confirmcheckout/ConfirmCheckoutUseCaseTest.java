@@ -11,8 +11,10 @@ import dev.domaincentric.dca.buildingblocks.hexagonal.port.out.DomainEventPublis
 import dev.domaincentric.dca.spring.InMemoryTransactionBoundary;
 import dev.domaincentric.sample.ecommerce.checkout.adapter.outgoing.persistence.InMemoryCheckoutSessionRepository;
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.CheckoutArticleDataPort;
+import dev.domaincentric.sample.ecommerce.checkout.application.shared.PaymentInitiationFailedException;
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.PaymentProvider;
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.PaymentProviderRegistry;
+import dev.domaincentric.sample.ecommerce.checkout.application.shared.StockReleaseFailedException;
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.StockReservationPort;
 import dev.domaincentric.sample.ecommerce.checkout.domain.model.BuyerInfo;
 import dev.domaincentric.sample.ecommerce.checkout.domain.model.CartId;
@@ -81,6 +83,42 @@ class ConfirmCheckoutUseCaseTest {
     assertEquals(CheckoutSessionStatus.ACTIVE, unplaced.status());
     assertFalse(unplaced.paymentSelection().hasReference(), "no payment is recorded");
     assertEquals(stock.reserved, stock.released, "the reservation is given back");
+  }
+
+  @Test
+  @DisplayName("A release Inventory refuses leaves the order's own failure to travel")
+  void aRefusedReleaseLeavesTheOrdersOwnFailureToTravel() {
+    final CheckoutSession session = sessionAtTheReview();
+    stock.releaseFailure =
+        new StockReleaseFailedException("Inventory is down", new IllegalStateException());
+    final ConfirmCheckoutUseCase useCase =
+        useCaseWith(new AuthorizingProvider(PaymentProviderId.of("other")));
+    final ConfirmCheckoutCommand command = commandFor(session);
+
+    assertThrows(PaymentDiffersFromReviewException.class, () -> useCase.execute(command));
+  }
+
+  @Test
+  @DisplayName("A release Inventory refuses leaves the refusal of a refused payment standing")
+  void aRefusedReleaseLeavesTheRefusalStanding() {
+    final CheckoutSession session = sessionAtTheReview();
+    stock.releaseFailure =
+        new StockReleaseFailedException("Inventory is down", new IllegalStateException());
+
+    assertInstanceOf(
+        ConfirmCheckoutResult.PaymentInitiationFailed.class,
+        useCaseWith(new RefusingProvider()).execute(commandFor(session)));
+  }
+
+  @Test
+  @DisplayName("A release that fails for a reason the port does not declare is no refusal")
+  void aReleaseFailingOtherwiseTravelsOn() {
+    final CheckoutSession session = sessionAtTheReview();
+    stock.releaseFailure = new IllegalStateException("a defect");
+    final ConfirmCheckoutUseCase useCase = useCaseWith(new RefusingProvider());
+    final ConfirmCheckoutCommand command = commandFor(session);
+
+    assertThrows(IllegalStateException.class, () -> useCase.execute(command));
   }
 
   private ConfirmCheckoutUseCase useCaseWith(final PaymentProvider provider) {
@@ -155,6 +193,40 @@ class ConfirmCheckoutUseCaseTest {
     }
   }
 
+  /** The chosen provider, refusing to open any payment. */
+  private static final class RefusingProvider implements PaymentProvider {
+
+    @Override
+    public PaymentProviderId providerId() {
+      return CHOSEN;
+    }
+
+    @Override
+    public String displayName() {
+      return "Refusing provider";
+    }
+
+    @Override
+    public String initiatePayment(final CheckoutSessionId sessionId, final Money amount) {
+      throw new PaymentInitiationFailedException(CHOSEN, "declined");
+    }
+
+    @Override
+    public PaymentResult confirmPayment(final String providerReference) {
+      return PaymentResult.success(providerReference);
+    }
+
+    @Override
+    public PaymentResult cancelPayment(final String providerReference) {
+      return PaymentResult.success(providerReference);
+    }
+
+    @Override
+    public boolean isAvailable() {
+      return true;
+    }
+  }
+
   /** A registry that answers every id with the one provider it holds. */
   private record AnsweringRegistry(PaymentProvider provider) implements PaymentProviderRegistry {
 
@@ -174,11 +246,15 @@ class ConfirmCheckoutUseCaseTest {
     }
   }
 
-  /** A stock that reserves every line and remembers what was reserved and given back. */
+  /**
+   * A stock that reserves every line and remembers what was reserved and given back; a release
+   * fails with {@code releaseFailure} when one is set.
+   */
   private static final class RecordingStockReservation implements StockReservationPort {
 
     private final List<Line> reserved = new ArrayList<>();
     private final List<Line> released = new ArrayList<>();
+    private RuntimeException releaseFailure;
 
     @Override
     public Optional<ProductId> reserve(final List<Line> lines) {
@@ -188,6 +264,9 @@ class ConfirmCheckoutUseCaseTest {
 
     @Override
     public void release(final List<Line> lines) {
+      if (releaseFailure != null) {
+        throw releaseFailure;
+      }
       released.addAll(lines);
     }
   }

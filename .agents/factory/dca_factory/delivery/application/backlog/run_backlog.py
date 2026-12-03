@@ -6,17 +6,24 @@ from __future__ import annotations
 import dataclasses
 import typing
 
-from ....building_blocks import UseCase
+from ....building_blocks import UseCase, UseCaseException
 from ..requests.request_queue import RequestQueue, RunAsked
 from ..shared.backlog_schedule import BacklogSchedule, ScheduleRead
 from ..shared.backlog_worker import BacklogCheckout, BacklogWorker, Child
-#: What the run calls when nothing more can run: the lessons a moment proposes — [(record id, kind, where)]; the
-#: composition root hands learning's (delivery knows no lesson).
+#: What the run calls when nothing more can run: the lessons a moment proposes and the cleanup tasks it drafts —
+#: [(record or task id, kind — `task` for a cleanup draft —, where)]; the composition root hands learning's (delivery
+#: knows no lesson).
 ProposeLessons = typing.Callable[[str], typing.List[typing.Tuple[str, str, str]]]
 from ...domain.model.moment import Moment
 from ..shared.requests import RequestFacts, stories_of
 from ..shared.run_lines import RunLines
+from ..shared.run_stop import DOWN_EXIT
 from ..delivery.pipeline_rules import decides
+
+
+#: A story's exits that are a wait, not a stop: for a person's decision (3), or for its readers, a request the factory
+#: works before the story runs again (8) — the run goes on, the schedule skips the story until what it waits for changed.
+WAITS = (3, 8)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -51,7 +58,7 @@ class RunBacklogUseCase(RunBacklogInputPort):
         self._worker = worker
         self._queue = queue
         self._lines = lines
-        self._skipped: typing.Dict[str, int] = {}
+        self._skipped: typing.Dict[str, typing.Tuple[int, str]] = {}
 
     def execute(self, command: RunBacklogCommand) -> int:
         self._skipped = {}
@@ -79,11 +86,8 @@ class RunBacklogUseCase(RunBacklogInputPort):
             if stop:
                 self._lines.out(f"factory: {stop} exists — the backlog run stops here. Remove it to run again.")
                 return 0
-            # a person's requests go before the next story: a stop, what a skill works, a story to run now
+            # a person's requests go before the next story: what a skill works, a story to run now
             if not command.dry:
-                if self._queue.take_stop():
-                    self._checkout.backlog_off()          # a stop ends the factory: no later start runs the backlog
-                    return 0
                 self._worker.work(())
                 asked = self._take_run(())
                 if asked:
@@ -91,7 +95,7 @@ class RunBacklogUseCase(RunBacklogInputPort):
                     self._lines.out(f"══ story {story} from {asked.start}  (request {asked.request['id']})")
                     code = self._worker.run(story, asked.start)
                     self._queue.run_ended(asked.request, code)
-                    if code in (0, 3) or self._skip(command, story, code):
+                    if code == 0 or code in WAITS or self._skip(command, story, code):
                         last = None
                         continue
                     self._lines.err(f"factory: story {story} stopped (exit {code}) — the backlog run ends here.")
@@ -100,7 +104,7 @@ class RunBacklogUseCase(RunBacklogInputPort):
                 if refreshed and refreshed != claims:
                     self._lines.out(refreshed)
                 claims = refreshed
-            schedule = self._schedule.read(1, (), tuple(self._skipped))
+            schedule = self._schedule.read(1, (), self._skip_set())
             if not schedule.readable:
                 return self._unreadable(schedule)
             if schedule.following:
@@ -121,9 +125,10 @@ class RunBacklogUseCase(RunBacklogInputPort):
                     return 0
                 code = self._worker.run(story, start)
                 if code == 0:
+                    self._skipped.pop(story, None)          # it ran again on its change and went on
                     last = following
                     continue
-                if code == 3 or self._skip(command, story, code):     # 3: waits for a decision; the schedule skips it
+                if code in WAITS or self._skip(command, story, code):     # waits: the schedule skips it
                     last = None
                     continue
                 self._lines.err(f"factory: story {story} stopped (exit {code}) — the backlog run ends here.")
@@ -160,11 +165,9 @@ class RunBacklogUseCase(RunBacklogInputPort):
             if stopping is None:
                 stop = self._checkout.stop_asked()
                 if stop:
-                    self._lines.out(f"factory: {stop} exists — no further story starts; the running ones finish.")
+                    self._lines.out(f"factory: {stop} asks it down — no further story starts; the running ones "
+                                    "finish.")
                     stopping = "stop"
-            if stopping is None and self._queue.take_stop():
-                self._checkout.backlog_off()
-                stopping = "stop"
             for request_id, (child, request) in list(asked.items()):
                 code = child.ended()
                 if code is None:
@@ -180,7 +183,10 @@ class RunBacklogUseCase(RunBacklogInputPort):
                     self._queue.run_ended(ran_for.pop(story), code)
                 if code == 0:
                     seen.add((story, start))
-                elif code != 3 and not self._skip(command, story, code):
+                    self._skipped.pop(story, None)          # it ran again on its change and went on
+                elif code == DOWN_EXIT and stopping == "stop":
+                    self._lines.out(f"factory: story {story} ended after its stage, as asked — it resumes there.")
+                elif code not in WAITS and not self._skip(command, story, code):
                     self._lines.err(f"factory: story {story} stopped (exit {code}) — no further story starts; the "
                                     "running ones finish.")
                     stopping = stopping if stopping is not None else code
@@ -212,7 +218,7 @@ class RunBacklogUseCase(RunBacklogInputPort):
                     launched = True
                 loose = 0 if lane else sum(1 for _c, r in asked.values() if not stories_of(r))
                 backlog = not lane or self._checkout.backlog_on()
-                schedule = self._schedule.read(max(0, slots - loose), sorted(busy), tuple(self._skipped)) if backlog \
+                schedule = self._schedule.read(max(0, slots - loose), sorted(busy), self._skip_set()) if backlog \
                     else ScheduleRead(True, "factory: the backlog is off — a person's requests are worked, and a story "
                                             "asked to run; `factory.sh up` works the backlog off.")
                 if not schedule.readable:
@@ -234,8 +240,8 @@ class RunBacklogUseCase(RunBacklogInputPort):
             if not children and not asked and not launched:
                 if stopping is not None:
                     return failed if isinstance(stopping, int) or failed else 0
-                if lane and not self._checkout.backlog_on() and not self._checkout.page_open():
-                    self._lines.out("factory: the backlog is off and no page is open — the worker ends.")
+                if lane and not self._checkout.backlog_on() and self._checkout.page_left():
+                    self._lines.out("factory: the page it worked for is gone — the worker ends.")
                     return 0
                 if not command.watch or not (command.stay or schedule.waits):
                     self._nothing_more(schedule, command.watch)
@@ -259,19 +265,23 @@ class RunBacklogUseCase(RunBacklogInputPort):
         (4 with the cap reached), a configuration nothing could run with (2). True when the run goes on."""
         if not command.keep_going or code in (2, 5) or (code == 4 and self._worker.capped()):
             return False
-        self._skipped[story] = code
+        self._skipped[story] = (code, self._schedule.digest(story))
         self._lines.err(f"factory: story {story} stopped (exit {code}) — --keep-going skips it and what depends on "
                         "it; the backlog run goes on.")
         return True
+
+    def _skip_set(self) -> typing.Tuple[str, ...]:
+        """The stories set aside, each with the digest it stopped on: the schedule voids a skip whose story changed."""
+        return tuple(f"{story}@{digest}" for story, (_code, digest) in self._skipped.items())
 
     def _skipped_exit(self) -> int:
         """The run's exit once nothing more can start: 0, or the first stop's code where --keep-going skipped one."""
         if not self._skipped:
             return 0
         self._lines.err("factory: stopped in this run and skipped: "
-                        + ", ".join(f"{story} (exit {code})" for story, code in self._skipped.items())
+                        + ", ".join(f"{story} (exit {code})" for story, (code, _digest) in self._skipped.items())
                         + " — `factory.sh status` says why.")
-        return next(iter(self._skipped.values()))
+        return next(iter(self._skipped.values()))[0]
 
     def _unreadable(self, schedule: ScheduleRead) -> int:
         self._lines.err(schedule.text)
@@ -282,7 +292,16 @@ class RunBacklogUseCase(RunBacklogInputPort):
         """What repeats across the stories becomes a lesson in decide, beside the stories — none waits for it."""
         if self._lessons is None or self._now is None:
             return
-        for rid, kind, where in self._lessons(self._now()):
+        try:
+            proposed = self._lessons(self._now())
+        except UseCaseException as refused:
+            self._lines.out(f"factory: what repeats across the stories was not filed — {refused}")
+            return
+        for rid, kind, where in proposed:
+            if kind == "task":
+                self._lines.out(f"factory: a cleanup task waits as a draft — open findings of one class closed together "
+                                f"({where}); release it like any task: /factory-backlog release {rid}")
+                continue
             self._lines.out(f"factory: a lesson waits in decide — the same {kind} in several stories ({where}); "
                             f"/factory-decisions {rid}")
 

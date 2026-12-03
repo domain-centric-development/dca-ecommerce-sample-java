@@ -9,9 +9,8 @@ import typing
 from ....building_blocks import UseCase
 from ...domain.model.story_state import RUNNABLE
 from ...domain.model.usage import USAGE_FIELDS
-from ..requests.list_requests import ListRequestsQuery, ListRequestsUseCase
 from ..shared.pending import mark_pending
-from ..shared.requests import PENDING, RequestStore, place_of
+from ..shared.requests import PENDING, RequestStore, counts_by_state, place_of
 from ..description.parts import parts_as_they_stand
 from ..shared.description_store import DescriptionStore
 from ..shared.status_facts import StatusFacts
@@ -37,6 +36,10 @@ LANES = dict(unreleased="draft", delivered="delivered", superseded="superseded",
              waiting="running", published="running", **{"in-progress": "running"}, resumable="running")
 
 
+#: The runner's step that checks a stage's gate itself, between two stages: `gate-<stage>`.
+GATE_STEP = "gate-"
+
+
 @dataclasses.dataclass(frozen=True)
 class ShowStatusQuery:
     """`live`: with what only a look now can say — the worker, the activity inside a running stage, how long ago."""
@@ -48,17 +51,20 @@ class ShowStatusInputPort(UseCase[ShowStatusQuery, Model], typing.Protocol):
     """Where the factory stands."""
 
 
-class ShowStatusUseCase(ShowStatusInputPort):
-    """The status every view draws — the terminal, the page, the cockpit, a session's start: the order, the marks,
-    the words, the figures and every action are decided here, a view composes none of its own."""
+class StatusOverview:
+    """Where the factory stands, as every view draws it — the terminal, the page, the cockpit, a session's start: the
+    order, the marks, the words, the figures and every action are decided here, a view composes none of its own. The
+    status shows it whole; the story, the epic and the help each show a part of it, so they read it from here, never
+    through the status's input port (DCA-USE-016)."""
 
     def __init__(self, facts: StatusFacts, requests: RequestStore, description: DescriptionStore) -> None:
         self._facts = facts
         self._requests = requests
         self._description = description
 
-    def execute(self, query: ShowStatusQuery) -> Model:
-        facts, live = self._facts, query.live
+    def of(self, live: bool = False) -> Model:
+        """The whole picture; `live` adds what only a look now can say."""
+        facts = self._facts
         profile = facts.profile()
         data = facts.schedule()
         stories, order = data["stories"], data["order"]
@@ -78,7 +84,7 @@ class ShowStatusUseCase(ShowStatusInputPort):
                                          story.get("start") or "")
             # the tests a gate of this story ran again alone and saw green: red in the whole suite, not the story's
             flaky = sorted(facts.flaky_tests(story_id))
-            signals = facts.story_signals(story_id, facts.story_records(story_id, story.get("path")),
+            signals = facts.story_signals(story_id, story.get("path"), facts.story_records(story_id, story.get("path")),
                                           story.get("body") or "")
             rows.append(dict(journal=facts.has_journal(story_id), done=done, epic=story.get("epic", ""), story=story_id,
                              flaky=flaky, signals=signals,
@@ -96,8 +102,9 @@ class ShowStatusUseCase(ShowStatusInputPort):
                 if mark == "stopped" and stage:            # where it stands: the stage it goes on from
                     waiting[-1]["course"] = self._course(story_id, story, stage, "", windows, at="stopped")
         counted = dict(waiting=0, answered=0)
-        for name, front, _body, state, error, path in facts.decision_files():
-            story_id = str(front.get("story", "")).strip() if not error else ""
+        for record in facts.decision_files():
+            name, front, state, error, path = record.id, record.front, record.state, record.error, record.path
+            story_id = record.field("story") if not error else ""
             if story_id in stories:
                 continue                                  # its story's row already says so
             lesson = not error and str(front.get("kind", "")).strip().lower() == "lesson"
@@ -110,8 +117,7 @@ class ShowStatusUseCase(ShowStatusInputPort):
                                     record=facts.shown(path), draft=False,
                                     place=place_of(str(front.get("request", "")).strip()) if not error else "decide",
                                     action=self._action(skill="/factory-decisions",
-                                                        shell=f"write the answer into {facts.shown(path)} under "
-                                                              "`## Answer`",
+                                                        shell=f"{RUNNER} answer {name} <option> --why \"<your words>\"",
                                                         label="answer", primary=True)))
         running: typing.List[Model] = []
         held = facts.claim() if live else None
@@ -204,7 +210,7 @@ class ShowStatusUseCase(ShowStatusInputPort):
         delivered_curve = self._curve([r for r in rows if r["done"] and r["delivered"]])
         next_line = self._next_line(data, stories, rows, empty, attention)
         extra = []
-        requests = ListRequestsUseCase(self._requests).execute(ListRequestsQuery())["counts"]
+        requests = counts_by_state(self._requests.all())
         if any(requests.values()):
             extra.append("requests: " + ", ".join(f"{n} {state}" for state, n in requests.items() if n)
                          + " — `factory.sh requests`")
@@ -234,8 +240,8 @@ class ShowStatusUseCase(ShowStatusInputPort):
         for part in description:
             part["mark"] = "done" if part["present"] and not part["missing"] and not part["empty"] else "question"
         findings = self._findings()
-        # the review perspectives the profile asks for now — a view shows a story's `review:<name>` processes for
-        # these alone, never a reviewer a profile named before (an old `reviews/dca.md`, a `review:dca` in the journal)
+        # the judge's perspectives the profile asks for now — a view shows a story's older `review:<name>` processes
+        # for these alone (an old `reviews/dca.md`, a `review:dca` in the journal); the one `review` process always
         perspectives = [dict(name=name, carrier=carrier) for name, carrier in facts.perspectives(profile)]
         # an action whose request is written already says so instead of offering it twice
         mark_pending([a for row in rows for a in row["actions"]] + [a for epic in epics for a in epic["actions"]]
@@ -291,7 +297,8 @@ class ShowStatusUseCase(ShowStatusInputPort):
         or its first."""
         kind = self._facts.story_kind(story["path"]) if story and story.get("path") else "story"
         stages = self._facts.stage_course(kind)
-        now = part or (windows[stage][0] if stage in windows else stage)
+        checked = stage[len(GATE_STEP):] if stage.startswith(GATE_STEP) else stage   # the runner checks its gate
+        now = part or (windows[checked][0] if checked in windows else checked)
         here = stages.index(now) if now in stages else -1
         return [dict(stage=s, state="done" if n < here else at if n == here else "open") for n, s in enumerate(stages)]
 
@@ -300,15 +307,16 @@ class ShowStatusUseCase(ShowStatusInputPort):
         """(mark, state words, action) for one story — the words a person uses."""
         state, detail = story["state"], story.get("detail", "")
         records = self._facts.story_records(story_id, story.get("path"))
-        open_records = [(path, front) for path, front, _body, st, _a in records if DecisionState(st).waits]
+        open_records = [r for r in records if DecisionState(r.state).waits]
         shown = self._facts.shown
-        record = shown(open_records[0][0]) if open_records else ""
-        by_hand = f"write the answer into {record} under `## Answer`" if record else ""
-        if state == "waiting" and any(is_acceptance(f) for _p, f in open_records):
-            record = next(shown(p) for p, f in open_records if is_acceptance(f))
+        record = shown(open_records[0].path) if open_records else ""
+        rid = open_records[0].id if open_records else ""
+        by_hand = f"{RUNNER} answer {rid or record} <option> --why \"<your words>\"" if record else ""
+        if state == "waiting" and any(is_acceptance(r.front) for r in open_records):
+            record = next(shown(r.path) for r in open_records if is_acceptance(r.front))
             return "look", "waiting for your acceptance", self._action(
                 skill="/factory-decisions", look=str(profile.get("run", "")).strip() or "start the application",
-                shell=f"write accepted or your correction into {record} under `## Answer`", label="look at it",
+                shell=f"{RUNNER} accept {story_id} [--correct \"<code>: <your words>\"]", label="look at it",
                 primary=True)
         if state == "waiting":
             return "question", "waiting for your answer", self._action(skill="/factory-decisions", shell=by_hand,
@@ -316,12 +324,12 @@ class ShowStatusUseCase(ShowStatusInputPort):
         if state == "unreleased":
             return "question", "draft — waits for your release", self._action(
                 text="release it", skill=f"/factory-backlog release {story_id}",
-                shell=f"set `status: approved` in {str(story.get('path', 'the story')).replace(chr(92), '/')}",
+                shell=f"{RUNNER} backlog release {story_id}",
                 label="release", primary=True)
         if state == "stopped":
             return "stopped", "stopped", self._action(text=detail, skill=f"/factory-status {story_id}",
                                                       shell=f"{RUNNER} status --story {story_id}")
-        if "possibly interrupted" in detail:
+        if "interrupted" in detail:
             return "stopped", "interrupted?", self._action(text=detail, skill=f"/factory-run {story_id}",
                                                            shell=f"{RUNNER} run --story {story_id}",
                                                            label="run it again")
@@ -331,10 +339,11 @@ class ShowStatusUseCase(ShowStatusInputPort):
             return "done", f"delivered, {detail}" if detail else "delivered", self._action()
         if state == "published":
             return "look", "published — waits for its merge", self._action(
-                text="open the merge request from its branch; once merged, any factory's next look releases the claim",
-                shell=f"{RUNNER} integrate {story_id}  (only after another merge request landed first)")
+                text="open the merge request from its branch; once merged, any factory's next look releases the claim "
+                     "— integrate it again only after another merge request landed first",
+                shell=f"{RUNNER} integrate {story_id}")
         if state == "claimed":
-            return "none", "claimed elsewhere", self._action(text=detail, shell=f"{RUNNER} release {story_id} --force")
+            return "none", "claimed elsewhere", self._action(text=detail, shell=f"{RUNNER} release-claim {story_id} --force")
         if str(story.get("kind", "")) == "adopt" and state in ("ready", "in-progress", "resumable"):
             return "none", "to adopt", self._action(text=detail)
         if state == "blocked":
@@ -347,8 +356,8 @@ class ShowStatusUseCase(ShowStatusInputPort):
     def _open_record(self, story_id: str, story: Model) -> str:
         """The open record a waiting story waits on, as a path a person reads — '' where none is open."""
         records = self._facts.story_records(story_id, story.get("path"))
-        opened = [(path, front) for path, front, _b, st, _a in records if DecisionState(st).waits]
-        chosen = next((p for p, f in opened if is_acceptance(f)), opened[0][0] if opened else "")
+        opened = [r for r in records if DecisionState(r.state).waits]
+        chosen = next((r.path for r in opened if is_acceptance(r.front)), opened[0].path if opened else "")
         return self._facts.shown(chosen) if chosen else ""
 
     def _next_line(self, data: Model, stories: Model, rows: typing.List[Model], empty: typing.List[str],
@@ -363,12 +372,25 @@ class ShowStatusUseCase(ShowStatusInputPort):
             return dict(text=f"The epic {empty[0]} has no story yet — cut its stories.",
                         action=self._action(skill=f"/factory-backlog stories {empty[0]}", shell="",
                                             label="suggest stories", primary=True))
+        undescribed = [p["part"] for p in parts_as_they_stand(self._description)
+                       if p["part"] in ("product", "tech") and not p["present"]]
+        if undescribed and not any(r["state"] in ENDED_WORDS for r in rows):
+            # setting the factory up needs no description; the first story's plan reads it — so it is asked for here,
+            # before that story, never as a stop in the middle of its run
+            return dict(text=f"The {' and '.join(undescribed)} description is not written yet — the first story's "
+                             f"plan reads it. Say in a few words what is built and for whom; the factory writes it "
+                             f"(worked by `factory.sh up`).",
+                        action=self._action(skill="/factory-setup",
+                                            shell=f'{RUNNER} request describe "<what is built, for whom>"',
+                                            label="describe it", primary=True))
         if not rows:
-            return dict(text="The backlog is empty — write the first story.",
-                        action=self._action(skill="/factory-backlog", shell="", label="write a wish", primary=True))
+            return dict(text="The backlog is empty — write the first story (worked by `factory.sh up`).",
+                        action=self._action(skill="/factory-backlog", shell=f'{RUNNER} request wish "<what you want>"',
+                                            label="write a wish", primary=True))
         if all(r["state"] in ENDED_WORDS for r in rows):
             return dict(text="Every story is delivered — write the next one.",
-                        action=self._action(skill="/factory-backlog", shell="", label="write a wish", primary=True))
+                        action=self._action(skill="/factory-backlog", shell=f'{RUNNER} request wish "<what you want>"',
+                                            label="write a wish", primary=True))
         holder = next((r for r in rows if r["mark"] in ("look", "question", "stopped")), None)
         busy = next((r for r in rows if r["mark"] == "running"), None)
         action = self._action()
@@ -447,19 +469,26 @@ class ShowStatusUseCase(ShowStatusInputPort):
             if not c["here"]:
                 found.append(dict(entry, kind="orphan", action=self._action(
                     text="this checkout has no such story — take the claim away",
-                    shell=f"{RUNNER} release {story} --force")))
+                    shell=f"{RUNNER} release-claim {story} --force")))
                 continue
             if (c["epic"] and c["epic"] != c["own_epic"]) or (c["title"] and c["title"] != c["own_title"]):
                 found.append(dict(entry, kind="collision", action=self._action(
                     text=f"another factory claimed {story} for \"{c['title']}\" — give yours another id",
                     skill="/factory-backlog",
-                    shell=f"python3 .agents/factory/factory-cli.py --free-id {re.sub(r'[-_]?[0-9]+$', '', story)}")))
+                    shell=f"{RUNNER} backlog free-id {re.sub(r'[-_]?[0-9]+$', '', story)}")))
                 continue
             found.append(dict(entry, kind="held", action=self._action(
                 text="not built here" + ("; a stale claim may be forgotten — ask its holder, or take it away" if stale
                                          else ""),
-                shell=f"{RUNNER} release {story} --force" if stale else "")))
+                shell=f"{RUNNER} release-claim {story} --force" if stale else "")))
         return found
+
+
+class ShowStatusUseCase(StatusOverview, ShowStatusInputPort):
+    """The status, whole."""
+
+    def execute(self, query: ShowStatusQuery) -> Model:
+        return self.of(query.live)
 
 
 def is_acceptance(front: Model) -> bool:

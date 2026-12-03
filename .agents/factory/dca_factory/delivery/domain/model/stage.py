@@ -8,6 +8,7 @@ import re
 import typing
 
 from ....building_blocks import Value
+from .reach import ShellHead
 
 
 #: A hand-over's file name — one word or a hyphenated phrase, `.md`, no folder.
@@ -34,8 +35,9 @@ class HandOver(Value):
             raise ValueError(f"{self.value!r} is no hand-over file name")
 
 
-class ProfileCommand(Value):
-    """A command the stack profile declares under this key — `architecture`, `format`."""
+class StageCommandKey(Value):
+    """The profile key of a command a stage's gate runs — `architecture`, `format`. Named a key, not a command: the
+    command is what the profile says under it."""
 
     value: str
 
@@ -88,6 +90,8 @@ class Trait(enum.Enum):
     - RED         a story's mapped tests are red at its gate (a journey's and an adoption's green);
     - LISTS       its hand-over lists the files it changed, and its gate holds it to that list;
     - GUARDED     it writes production code, under the profile's guard skill;
+    - WRITES      it decides or writes the change: the skills it carries that declare rule ids are the project's rule
+                  sets — what the one review checks the change against and the only skills a finding's rule resolves in;
     - SUITE       its gate runs the policy's required suites whole;
     - IN_ORDER    a step of the story's run order (adopt and integrate are steps after it)."""
 
@@ -97,6 +101,7 @@ class Trait(enum.Enum):
     RED = "red"
     LISTS = "lists"
     GUARDED = "guarded"
+    WRITES = "writes"
     SUITE = "suite"
     IN_ORDER = "in_order"
 
@@ -116,6 +121,45 @@ class Role(enum.Enum):
     INTEGRATES = "integrates"
 
 
+class RefusalClass(enum.Enum):
+    """Why a stage cannot let the story on by its own work: named by the stage that found it — `back: <class>` in its
+    hand-over, a decision record for a decision —, sent where the stage table routes it for the story's kind, never
+    where the finding stage says. What each one means, in the words a stage reads, is the table's too."""
+
+    TEST_DEFECT = "test-defect"     # a test cannot pass for a reason in its own code; what it asserts is right
+    WEAK_TEST = "weak-test"         # a test asserts less than its criterion says
+    CODE_DEFECT = "code-defect"     # the production code does not meet a criterion or a rule
+    DECISION = "decision"           # a choice only a person may make
+
+
+class HandOverField(enum.Enum):
+    """A field of a hand-over's block — what a stage file declares its hand-over carries."""
+
+    BRIEF = "brief"                 # the digest of the brief the stage worked from
+    NEEDS_HUMAN = "needs_human"     # the ids of the decision records the stage asks — the stage has stopped
+    CONTRADICTION = "contradiction"  # what in the specification cannot all hold, where that is why it asks
+    APPLIED = "applied"             # the ids of the answered records the stage applied
+    BACK = "back"                   # the refusal class of what the stage found, routed by the stage table
+    VERDICT = "verdict"             # the judge's verdict word
+    CAUSES = "causes"               # why each fixed failure could happen, and where it is fixed
+    DOCUMENTS = "documents"         # the documents updated, each with how it was verified
+    UNDOCUMENTED = "undocumented"   # the terms left open, each with what it waits for
+
+
+class Elsewhere(enum.Enum):
+    """A route that is no stage: a person decides, or the round stays at the stage that found it."""
+
+    PERSON = "person"
+    ROUND = "round"
+
+
+class Taken(Value):
+    """A refusal class a stage takes — the stage a story of one of <kinds> goes to when a stage names it."""
+
+    refusal: RefusalClass
+    kinds: typing.FrozenSet[StoryKind]
+
+
 ALL_KINDS = frozenset(StoryKind)
 
 #: The kinds whose criteria are proven by tests: a task has none — the existing suite, run whole, is its evidence.
@@ -132,7 +176,7 @@ class Stage(Value):
     traits: typing.FrozenSet[Trait] = frozenset((Trait.GATED, Trait.IN_ORDER))
     #: the profile's extra commands its gate runs, in this order; a key not declared is skipped and named — a gate
     #: failing on a command nobody configured gets switched off
-    commands: typing.Tuple[ProfileCommand, ...] = ()
+    commands: typing.Tuple[StageCommandKey, ...] = ()
     #: the hand-overs whose size its gate weighs against the criteria
     sizes: typing.Tuple[HandOver, ...] = ()
     #: what it is for, as a person reads it
@@ -141,3 +185,15 @@ class Stage(Value):
     frame: typing.Optional[StageText] = None
     #: what it is for in the run
     role: typing.Optional[Role] = None
+    #: the refusal classes it takes, per kind — where the run sends a story whose stage named one of them
+    takes: typing.Tuple[Taken, ...] = ()
+    #: the refusal classes it may name in its hand-over (`back: <class>`) — a decision every stage may ask
+    raises: typing.Tuple[RefusalClass, ...] = ()
+    #: the commands its shell has beyond what every stage's has — offered in its prompt and brief, allowed to its tool
+    shell: typing.Tuple[ShellHead, ...] = ()
+    #: the fields its hand-over's block carries — what the factory reads of the hand-over, and nothing else
+    carries: typing.Tuple[HandOverField, ...] = ()
+
+    def taking(self, refusal: RefusalClass, kind: StoryKind) -> bool:
+        """Whether a story of <kind> goes to this stage when a stage names <refusal>."""
+        return any(taken.refusal is refusal and kind in taken.kinds for taken in self.takes)

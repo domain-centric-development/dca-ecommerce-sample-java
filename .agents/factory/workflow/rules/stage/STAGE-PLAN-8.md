@@ -2,6 +2,8 @@
 id: STAGE-PLAN-8
 part: told
 why: without a level per scenario the test stage guessed where each criterion is tested
+origin: 192cda9f
+held_by: GATE-PLAN-LEVELS, GATE-HAPPY-PATH, GATE-ADAPTER-SHAPE, GATE-LEVELS
 stages:
 - plan
 section: Do
@@ -27,30 +29,24 @@ order: 8
      - A refusal: the port test asserts the case the use case returns (with its values) or the failure it throws; the
        adapter stub answers with that same case or throws that same failure. Any other change: the stub answers with
        the outcome the port test asserts.
-     - A quoted shown text stands in the adapter test as quoted — the test gate looks for it.
      - The adapter shape names its test after the **state the adapter shows** (`showsATitleOf200Characters`), never the
-       scenario's action — the stub hands it that state, the test cannot perform the action. The test stage uses that
-       name; `tests-planned` holds it.
+       scenario's action — the stub hands it that state, the test cannot perform the action.
      - **Adapter shape only where the `Then` names something the adapter itself produces** (a quoted text the person
        did not enter, a status, a redirect, a control, a message, a mark). A value the use case computes or keeps
        (trimmed, counted, shown as entered) that the surface merely shows → port shape alone: an adapter test beside
-       it answers from a stub that already holds the value — **it reads back its stub.** The plan gate refuses an
-       adapter shape whose `Then` names no control, message, hint, page, status, or quoted text beyond the `When`'s
-       input (`adapter-shape`).
-     - **Thrown or returned refusals is the project's choice, never the plan's.** Read `product/tech.md` (or `tech:`):
-       `Refusals (<context>): thrown | returned`, else `Refusals: thrown | returned`; no line → the context's existing
-       use cases (closed result with refusal cases, or thrown failure types). Name it in `## Context`
-       (`refusals: <style> — <where read>`). Neither, in a story that refuses → stop once with `## needs-human` (choose,
-       record the line in tech.md). Never pick one; never a returned refusal beside a thrown one in one context.
+       it answers from a stub that already holds the value — **it reads back its stub.**
+     - **Thrown or returned refusals is the project's choice, never the plan's**: the skeleton's `refusals:` line.
+       None there → the context's existing use cases (closed result with refusal cases, or thrown failure types),
+       named in `## Context` (`refusals: <style> — <where read>`); neither, in a story that refuses → stop once with
+       `needs_human:` (record the line in tech.md).
    - **`browser-only (<why>)`** — a `Then` only a browser observes (a countdown, a script's reaction to a click, a
      notification, anything after load). Needs a browser runner. `browser: none` → plan the next level and name what
-     it cannot show. No `browser:` line and no runner → stop once with `## needs-human` (set one up, or record
+     it cannot show. No `browser:` line and no runner → stop once with `needs_human:` (set one up, or record
      `browser: none`).
-   - **No integration source set** (no `test.<name>:`, no `integration: none`) → stop once with `## needs-human` (set one
+   - **No integration source set** (no `test.<name>:`, no `integration: none`) → stop once with `needs_human:` (set one
      up — `dca-add integration-tests` in a DCA project — or record `integration: none`); a fallback per story is a
      decision nobody took. `integration: none` → next level the project has, and say so.
    - Never a level needing a framework the project lacks (a stack decision). A level never justifies a new surface:
      that is step 4's `needs-human`, not a new adapter.
-   - The test gate: a test the end-user command runs belongs to the happy path or a `browser-only` scenario.
    - **Journey** (`kind: journey`): no happy path, builds nothing — one journey test walking the epic's `## Journey`
      through the delivered stories, asserting the epic's outcome event, in the `test.journey:` source set.

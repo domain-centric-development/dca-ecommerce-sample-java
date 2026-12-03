@@ -2,6 +2,8 @@
 id: STAGE-PLAN-8A
 part: told
 why: domain types gained guards no plan named and no unit test covered
+origin: 8fe7a658
+held_by: GATE-INVARIANTS, GATE-INVARIANTS-COVER
 stages:
 - plan
 section: Do
@@ -17,7 +19,4 @@ order: 9
    - A value object built from input (a field a request, form or message fills) names refusing a missing value as a
      rule, with its failure (a missing title refused like an empty one). A value only code passes needs none.
    - The build writes no guard not named here: an unplanned check is code no test asked for.
-   - Name also the types the build will only reach (a new way to make an identifier from a request among them): the
-     test gate refuses a changed domain type without its line, the build gate one the change touched that the plan
-     never named (`invariants-cover`). One the build reaches after all gets its line in build.md, never a plan change
-     once tests are written.
+   - Name also the types the build will only reach (a new way to make an identifier from a request among them).

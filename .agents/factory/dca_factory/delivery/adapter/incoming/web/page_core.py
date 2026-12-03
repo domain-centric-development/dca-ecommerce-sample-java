@@ -25,10 +25,15 @@ const MARKS = {look: "!", question: "?", stopped: "✗", running: "▶", done: "
 const ICONS = {
   pass: '<path d="M6 10.4l2.7 2.7L14.2 7.6"/>', fail: '<path d="M6.6 6.6l6.8 6.8M13.4 6.6l-6.8 6.8"/>',
   wait: '<path d="M8 6.5v7M12 6.5v7"/>', ask: '<path d="M7.6 7.6a2.5 2.5 0 1 1 3.4 2.3c-.7.3-1 .8-1 1.5v.6M10 14.4v.1"/>'};
+// a wish's thread draws its moments with marks of its own (WP-234)
+const GLYPHS = {
+  words: '<path d="M5 6h10v7H10l-3 2.6V13H5z"/>', write: '<path d="M6 14.5l.8-2.8 6-6 2 2-6 6zM11.6 6.9l2 2"/>',
+  read: '<path d="M3.5 10s2.6-4.2 6.5-4.2 6.5 4.2 6.5 4.2-2.6 4.2-6.5 4.2S3.5 10 3.5 10z"/><circle cx="10" cy="10" r="1.8"/>',
+  critic: '<circle cx="9" cy="9" r="3.6"/><path d="M11.7 11.7l3.3 3.3"/>', release: '<path d="M10 14.5V6.5M6.8 9.6 10 6.4l3.2 3.2M6.5 14.5h7"/>'};
 const S = {tab: "now", menu: null, help: null, status: null, decisions: null, discover: null, requests: null, follow: null, followOn: "", autoFollow: "", factoryLogOff: false, followSource: null,
            followLines: [], drawer: null, opener: null, drafts: {}, handed: {}, fold: new Map(),
            rules: null, rulesFor: null, rulesOf: null, ruleView: "stage", ruleKind: "story", ruleStage: null, ruleStory: "", ruleOpen: "",
-           partText: {}, meta: {},
+           partText: {}, meta: {}, wishView: {},
            part: "", detail: "", storyFrom: "", record: "", topicPick: "", storyView: {}, changing: ""};
 const stored = key => { try { return localStorage.getItem(key) || ""; } catch (e) { return ""; } };
 const store = (key, value) => { try { localStorage.setItem(key, value); } catch (e) {} };
@@ -282,6 +287,7 @@ document.addEventListener("change", event => {
 // what the page itself calls: the backlog started and stopped, a request taken back or queued again, an output followed
 const CALLS = {
   async up() { const d = await api("/api/up", {by: by()}); toast(d.output || "up"); },
+  async drain() { const d = await api("/api/drain", {by: by()}); toast(d.output || "draining"); },
   async down(node) {
     const now = node.dataset.now === "1";
     if (now && !confirm("Interrupt the running stage too? Its work so far stays; the stage runs again later.")) return;
@@ -310,7 +316,7 @@ const CALLS = {
 };
 
 document.addEventListener("click", async event => {
-  const target = event.target.closest("[data-press],[data-call],[data-story],[data-tab],[data-pick],[data-filter],[data-part],[data-goto],[data-change],[data-record],[data-pick-topic],"
+  const target = event.target.closest("[data-press],[data-call],[data-story],[data-wish],[data-tab],[data-pick],[data-filter],[data-part],[data-goto],[data-change],[data-record],[data-pick-topic],"
     + "[data-rule-open],[data-rule-story],[data-rule-view],[data-rule-kind],[data-rule-stage]");
   if (!target) return;
   if (target.dataset.ruleOpen) return openRule(target.dataset.ruleOpen, target);
@@ -326,7 +332,7 @@ document.addEventListener("click", async event => {
     S.topicPick = target.dataset.pickTopic; place(); render(); return window.scrollTo(0, 0);
   }
   if (target.dataset.part !== undefined) { S.part = target.dataset.part; S.changing = ""; place(); render(); return window.scrollTo(0, 0); }
-  if (target.dataset.goto) { const at = $(target.dataset.goto); if (at) at.scrollIntoView({behavior: "smooth", block: "start"}); return; }
+  if (target.dataset.goto) { const at = document.getElementById(target.dataset.goto); if (at) at.scrollIntoView({behavior: "smooth", block: "start"}); return; }
   if (target.dataset.change !== undefined) {
     S.changing = target.dataset.change; render();
     const field = S.changing && document.querySelector("[data-draft^='describe:']");
@@ -337,6 +343,7 @@ document.addEventListener("click", async event => {
   if (target.dataset.pick) return scheme(target.dataset.pick);
   if (target.dataset.tab) return show(target.dataset.tab);
   if (target.dataset.story) return openStory(target.dataset.story);
+  if (target.dataset.wish) return openWish(target.dataset.wish);
   target.disabled = true;
   try {
     if (target.dataset.press) await press(target);
@@ -394,7 +401,8 @@ async function refresh() {
     if ((await Promise.all(jobs)).every(Boolean)) banner(S.meta.fixture ? `fixture “${S.meta.fixture}” — what the page shows is canned, every press is refused` : "", "info");
     if (slow) lastSlow = Date.now();
     // a story that runs is read again with each look, so its place shows its progress as it goes
-    if (onStoryPlace() && ((S.status || {}).running || []).some(r => r.story === S.detail)) await loadStory(S.detail);
+    if (onStoryPlace() && S.detail.startsWith("wish:")) await loadWish(S.detail.slice(5));   // a wish's thread is live
+    else if (onStoryPlace() && ((S.status || {}).running || []).some(r => r.story === S.detail)) await loadStory(S.detail);
     render();
   } finally { refreshing = false; }
 }
@@ -425,7 +433,9 @@ function renderFrame() {
   // a record waits where it is answered: a discovery's on discover, the description's on describe, the rest decide
   const asking = place => (st.waiting || []).filter(w => (w.place || "decide") === place).length;
   const tab = id => {
-    const n = ["decide", "discover", "describe"].includes(id) ? asking(id) : id === "run" ? (counts.failed || 0) : 0;
+    // a wish's questions are answered in its thread, under the backlog (WP-234)
+    const n = ["decide", "discover", "describe"].includes(id) ? asking(id) : id === "backlog" ? asking("wish")
+      : id === "run" ? (counts.failed || 0) : 0;
     const key = TABS.findIndex(([t]) => t === id);
     return {id, key, n, on: S.tab === id, first: S.tab === "now" && key === 0};
   };
@@ -435,7 +445,7 @@ function renderFrame() {
   $("main").setAttribute("aria-labelledby", S.tab === "now" || S.tab === "components" ? "home" : "tab-" + S.tab);
 }
 // the run from every page: what it does in a word and the one action; its panel the stories in flight, what comes next
-// and what waits. With the page open the backlog off lets the running stories finish — "stop" is after the story (WP-177)
+// and what waits. "stop" drains: no new story starts, the running ones finish, the factory stays up (`factory.sh drain`)
 function runControl(st, backlog) {
   const w = st.worker, running = st.running || [], ready = (st.queue || {}).ready || [], waits = (st.waiting || []).length;
   const titles = Object.fromEntries((st.rows || []).map(r => [r.story, r.title]));
@@ -444,7 +454,7 @@ function runControl(st, backlog) {
   const say = first ? `${backlog ? "" : "finishing "}${ui.em(first.story)}${more} · ${esc(first.part || first.stage)}`
     : backlog ? esc(st.worker_text || "the backlog is on") : `stopped${ready.length ? ` · ${ready.length} ready` : ""}`;
   const start = ui.btn("start the backlog", {icon: "play", primary: true, plain: true, bar: true, size: "s", title: "work the released stories off, one after the other — factory.sh up", attrs: {"data-call": "up"}});
-  const stop = ui.btn("stop", {icon: "stop", bar: true, size: "s", title: "no further story starts; the running one finishes — factory.sh down", attrs: {"data-call": "down"}});
+  const stop = ui.btn("stop", {icon: "stop", bar: true, size: "s", title: "no further story starts; the running ones finish, the factory stays up — factory.sh drain", attrs: {"data-call": "drain"}});
   const queued = (S.requests || {}).counts_text;
   const lines = [
     ready.length ? `next: ${ui.em(titles[ready[0]] || ready[0])}${ready.length > 1 ? `, then ${ready.length - 1} more` : ""}` : "",
@@ -452,7 +462,7 @@ function runControl(st, backlog) {
     queued ? esc(queued) : "",
     w ? esc(`${w.owner} since ${w.since_text}`) : ""].filter(Boolean);
   const acts = (backlog && !stopping
-      ? ui.btn("stop after the running story", {icon: "stop", attrs: {"data-call": "down"}}) + ui.btn("stop now", {icon: "stop", danger: true, attrs: {"data-call": "down", "data-now": "1"}})
+      ? ui.btn("stop after the running story", {icon: "stop", attrs: {"data-call": "drain"}}) + ui.btn("stop now", {icon: "stop", danger: true, attrs: {"data-call": "down", "data-now": "1"}})
       : !backlog ? ui.btn("start the backlog", {icon: "play", primary: true, plain: true, attrs: {"data-call": "up"}}) : "")
     + ui.link("open the run →", {quiet: true, compact: true, attrs: {"data-tab": "run"}});
   const runs = running.map(r => ({id: r.story, title: titles[r.story], steps: r.course, doing: r.activity,

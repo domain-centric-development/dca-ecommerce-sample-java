@@ -2,6 +2,8 @@
 id: STAGE-DOCUMENT-1
 part: told
 why: the code gained domain names the glossary never defined, so the language drifted from the code
+origin: cb147a90
+held_by: GATE-GLOSSARY
 stages:
 - document
 section: Do
@@ -19,5 +21,5 @@ order: 2
    - A term nobody can define is not carried: say so, never invent a definition.
    - The skeleton's `## Glossary` has one row per proposed term as the plan wrote it: keep its words in the entry's
      heading — domain word, code word in parentheses where they differ (`### Titel (TaskTitle)`). The gate finds a term by
-     any of those words, case aside. A term left out goes under `## Not documented` with what it waits for, nowhere else
+     any of those words, case aside. A term left out goes into the block's `undocumented:` with what it waits for, nowhere else
      (`factory-cli.py --contract glossary`).

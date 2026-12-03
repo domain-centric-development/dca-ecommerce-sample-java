@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import collections
 import enum
+import re
 import typing
 
 from ....building_blocks import Value
 from .track import TileTurn, Track, TrackTile, TrackWay, WayCost, reason_of, restarting
 from .rule import (
-    AGAIN, Citation, Count, Enforcement, Fired, KindName, OutcomeState, Part, Refused, Rule, RuleId, RuleState, Source,
+    AGAIN, Citation, Count, Enforcement, Fired, Judged, KindName, OutcomeState, Part, Refused, Rule, RuleId, RuleState, Source,
     StageName,
     STOP, Words)
 
@@ -137,12 +138,30 @@ class Problem(Value):
     said: Words
 
 
+class RefusalRoute(Value):
+    """Where the stage table sends a refusal class a rule names, for one kind: a stage, `again` (a round), `stop` (a
+    person)."""
+
+    kind: KindName
+    refusal: Words
+    to: StageName
+
+
 class Rulebook(Value):
-    """All rules and the table they are placed in."""
+    """All rules, the table they are placed in, and where the table routes each refusal class per kind."""
 
     rules: typing.Tuple[Rule, ...]
     rows: typing.Tuple[StageRow, ...]
     orders: typing.Tuple[KindOrder, ...]
+    routes: typing.Tuple[RefusalRoute, ...] = ()
+
+    def resolved(self, kind: KindName, target: StageName, here: StageName) -> StageName:
+        """<target> as a place of the kind's flow: a refusal class where the table routes it for <kind>, anything
+        else as it is."""
+        route = next((r for r in self.routes if r.kind == kind and r.refusal.value == target.value), None)
+        if route is None:
+            return target
+        return here if route.to.value == AGAIN else route.to
 
     def active(self) -> typing.Tuple[Rule, ...]:
         return tuple(r for r in self.rules if r.state is RuleState.ACTIVE)
@@ -194,7 +213,7 @@ class Rulebook(Value):
             for rule in self.chosen(stage, kind):
                 for outcome in rule.outcomes:
                     for target in outcome.goes:
-                        to = stage if target.value == AGAIN else target
+                        to = stage if target.value == AGAIN else self.resolved(kind, target, stage)
                         if to in steps or to.value == STOP:
                             found.append(Edge(stage, to, rule.id, outcome.state))
         return tuple(found)
@@ -355,13 +374,17 @@ class Rulebook(Value):
             if rule.part is Part.INSTRUCTION and rule.enforcement is Enforcement.INSTRUCTED and not rule.reason.value:
                 found.append(Problem(Words(f"{rule.id.value} says no `why:` — the failure it answers, in general "
                                            f"words, or `why: unknown` — {rule.source.value}")))
+            if rule.part is Part.INSTRUCTION and rule.enforcement is Enforcement.INSTRUCTED:
+                found += self.unsourced(rule)
             if rule.part is not Part.INSTRUCTION and not rule.title.value:
                 found.append(Problem(Words(f"{rule.id.value} has no `title:` — a person reads a rule by its name, "
                                            f"a short statement of what holds — {rule.source.value}")))
             if rule.part is not Part.INSTRUCTION and not rule.bound.value:
                 found.append(Problem(Words(f"{rule.id.value} is written but no code binds it — it decides nothing; "
                                            f"bind it or retire it — {rule.source.value}")))
-            nowhere = [t.value for o in rule.outcomes for t in o.goes if t not in places and t.value not in (AGAIN, STOP)]
+            classes = {r.refusal.value for r in self.routes}
+            nowhere = [t.value for o in rule.outcomes for t in o.goes
+                       if t not in places and t.value not in (AGAIN, STOP) and t.value not in classes]
             if rule.restart is not None and rule.restart.stage not in places:
                 nowhere.append(rule.restart.stage.value)
             if nowhere:
@@ -381,6 +404,84 @@ class Rulebook(Value):
         return tuple(found)
 
 
+    def unsourced(self, rule: Rule) -> typing.List[Problem]:
+        """A told rule that names no origin a clean-up could classify it by, none that says what holds it beside the
+        sentence, and one written against a judge's finding class that names nothing but the sentence to hold it."""
+        found = []
+        origin = rule.origin.value.strip()
+        if not origin:
+            found.append(Problem(Words(f"{rule.id.value} names no `origin:` — the commit or work package that wrote "
+                                       f"it, or `origin: unknown` — {rule.source.value}")))
+        elif not ORIGIN.match(origin):
+            found.append(Problem(Words(f"{rule.id.value} names `origin: {origin}` — a commit id, a work package "
+                                       f"(WP-<n>) or `unknown` — {rule.source.value}")))
+        found += self.unheld(rule)
+        if not (rule.finding.value or rule.since.value):
+            return found
+        held = rule.held_by.value.strip()
+        gates = {r.id.value for r in self.active() if r.part is Part.CHECK}
+        if not FINDING.match(rule.finding.value.strip()):
+            found.append(Problem(Words(f"{rule.id.value} names `finding: {rule.finding.value}` — the judge's finding "
+                                       f"class it answers, `<target>/<type>` — {rule.source.value}")))
+        if held != LESSON and not (rule.holders and all(h.value in gates for h in rule.holders)):
+            found.append(Problem(Words(
+                f"{rule.id.value} answers the judge's finding class {rule.finding.value} and names no gate check or "
+                f"lesson that holds it (`held_by: GATE-…` in force, or `held_by: {LESSON}`) — a finding that repeats "
+                f"becomes a check or a lesson, never one more told sentence — {rule.source.value}")))
+        if not SINCE.match(rule.since.value.strip()):
+            found.append(Problem(Words(f"{rule.id.value} answers a finding class and names no `since: YYYY-MM-DD` — "
+                                       f"the day the stages are first told it — {rule.source.value}")))
+        return found
+
+    def unheld(self, rule: Rule) -> typing.List[Problem]:
+        """A told rule that says nothing of what holds it beside the sentence — the gate checks or runner rules that
+        refuse a breach of it, `lesson`, or `none: <why only the stage can do it>` —, and one that names a holder no
+        rule in force has: without it, whether a sentence repeats a check is judged by eye."""
+        held = rule.held_by.value.strip()
+        if not held:
+            return [Problem(Words(
+                f"{rule.id.value} names no `held_by:` — the gate checks or runner rules that refuse a breach of it "
+                f"(`held_by: GATE-…, RUN-…`), `held_by: {LESSON}` for a finding class the lessons count, or "
+                f"`held_by: {NONE} <why only the stage can do it>` — {rule.source.value}"))]
+        if held.startswith(NONE):
+            return [] if held[len(NONE):].strip() else [Problem(Words(
+                f"{rule.id.value} says `held_by: {NONE}` and not why only the stage can do it — {rule.source.value}"))]
+        if held == LESSON:
+            return [] if rule.finding.value.strip() else [Problem(Words(
+                f"{rule.id.value} says `held_by: {LESSON}` and names no `finding:` — the lessons count a finding "
+                f"class, and only by it — {rule.source.value}"))]
+        enforcing = {r.id.value for r in self.active() if r.part is not Part.INSTRUCTION}
+        unknown = [h.value for h in rule.holders if h.value not in enforcing]
+        if unknown or not rule.holders:
+            return [Problem(Words(
+                f"{rule.id.value} says `held_by: {held}` — {', '.join(unknown) or 'no rule id'} is no gate check or "
+                f"runner rule in force; name what refuses a breach, `{LESSON}`, or `{NONE} <why>` — "
+                f"{rule.source.value}"))]
+        return []
+
+    def unoriginated(self) -> typing.Tuple[Rule, ...]:
+        """The active told rules whose `origin:` is `unknown` — nobody found what wrote them; information for the
+        clean-up, never a problem."""
+        return tuple(r for r in self.active() if r.part is Part.INSTRUCTION and r.origin.value.strip().lower() == UNKNOWN)
+
+    def recurred(self, judged: typing.Tuple[Judged, ...]) -> typing.Tuple[Problem, ...]:
+        """A finding class the judge confirmed again in a story begun on or after the day a told rule against it was
+        first told: the sentence did not hold it — it becomes the gate check, or the check named is too weak."""
+        found = []
+        for rule in self.active():
+            since = rule.since.value.strip()
+            if rule.part is not Part.INSTRUCTION or not rule.finding.value or not SINCE.match(since):
+                continue
+            again = sorted({j.story.value for j in judged
+                            if j.finding.value == rule.finding.value.strip() and j.began.value[:10] >= since})
+            if again:
+                held = rule.held_by.value or "nothing"
+                found.append(Problem(Words(
+                    f"{rule.id.value} is told against the finding class {rule.finding.value} since {since}, and the "
+                    f"judge confirmed it again in {', '.join(again)} — the sentence did not hold it; held by {held}: "
+                    f"make it a gate check that refuses the class — {rule.source.value}")))
+        return tuple(found)
+
     def unexplained(self) -> typing.Tuple[Rule, ...]:
         """The active told rules whose `why:` is `unknown` — a bet nobody can name the failure of; information, never a
         problem."""
@@ -394,8 +495,19 @@ class Rulebook(Value):
                                 f"its file and its stage's frame, never in a skill"))
 
 
-#: The `why:` of a told rule nobody can name the failure of.
+#: The `why:` of a told rule nobody can name the failure of, the `origin:` of one nobody found the source of.
 UNKNOWN = "unknown"
+#: A told rule's `origin:`: a commit id, a work package, or `unknown`.
+ORIGIN = re.compile(r"^(?:[0-9a-f]{7,40}|WP-\d+|unknown)$")
+#: A judge's finding class as a told rule names it: `<target>/<type>`.
+FINDING = re.compile(r"^[a-z][a-z-]*/[a-z][a-z-]*$")
+#: The day a told rule against a finding class is first told.
+SINCE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+#: `held_by:` for a class the lessons count: the learning loop proposes where its correction goes.
+LESSON = "lesson"
+#: `held_by:` of a told rule only a stage can keep — nothing refuses a breach of it: `none: <why>`.
+NONE = "none:"
+
 
 #: The places a rule may name beside the stage table: the commit hook and CI, a discovery's report.
 OUTSIDE_PLACES = ("commit", "discover")

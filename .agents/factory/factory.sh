@@ -9,6 +9,12 @@
 #   factory.sh setup --check                 what detection finds against the profile (read-only)
 #   factory.sh setup --write [--replace <key>]   adds the detected keys the profile lacks
 #   factory.sh backlog [--check]             every story's state and the next one; --check the backlog
+#   factory.sh backlog release <story>…      a checked draft without an open question approved, committed alone
+#   factory.sh backlog supersede <story> [--for <story>]   a story that is not delivered taken out of the backlog
+#   factory.sh backlog deliver-by-hand <story> --by <who> [--force]   a story a person built: delivered, claimed
+#   factory.sh backlog free-id <prefix>      the next story id no factory uses
+#   factory.sh backlog backfill-created      `created:` from git into every story and epic without one
+#   factory.sh backlog prove <story>         a claimed delivery handed to the adopt path
 #   factory.sh run [--story <id>] [--tool <tool>] [--from <stage>] [--watch [--stay] [--lane]] [--interval <s>]
 #                  [--max-stages <n>] [--story-budget <tokens>] [--separate-stages] [--parallel <n>] [--dry-run]
 #                  [--shared-builder] [--shared-verifier] [--keep-going]
@@ -18,15 +24,16 @@
 #                    every gate passed; --parallel runs up to <n> stories at once; shared stages are the
 #                    default, --shared-builder/--shared-verifier share one half over `stages: separate`;
 #                    --keep-going: a stopped story does not end the backlog run — it and what depends on it
-#                    are skipped, and the run ends when nothing more can start (a stop file still ends it)
+#                    are skipped, and the run ends when nothing more can start (a stop record still ends it)
 #   factory.sh up [--serve] [--port <n>] [--by <who>] [--tool <tool>] [--parallel <n>] [--interval <s>] [--keep-going] …
 #                    the backlog on, and the factory's worker started where none runs: `run --watch --stay --lane` in
 #                    the background, its pid and log beside the run folder; it works a person's requests at once and
-#                    the backlog off until `down`. --serve: the page too. --requests: the worker alone, the backlog as
-#                    it is (the page starts it so)
-#   factory.sh down [--now] [--no-wait]      the backlog off — no further story of it starts; with a page open its
-#                                            requests go on, without one the worker ends after its running stage;
-#                                            --now interrupts the running stage and ends the worker too
+#                    the backlog until `drain` or `down`; a stop asked before is taken back — one verb for "on".
+#                    --serve: the page too. --requests: the worker alone, the backlog as it is (the page starts it so)
+#   factory.sh drain [--down]                the backlog off — the worker stays up and waits, takes no new story, the
+#                                            running ones finish; --down: then it goes down after the last of them
+#   factory.sh down [--now] [--no-wait]      the backlog off and the worker ended after its running stage, on every OS
+#                                            (a stop record it reads between stages); --now interrupts that stage too
 #   factory.sh serve [--port <n>] [--open] [--background] [--stop] [--fixture <name>]   the factory's page on
 #                    127.0.0.1 — a URL with a token of this start; every press writes a request, worked while the page
 #                    is open. Each checkout takes a port of its own (8700–8899); --stop ends a page that runs in the
@@ -36,11 +43,20 @@
 #                    one request the factory's worker runs at once, beside any running story: wish, release,
 #                    stories, journey, describe, discover, epic-from, answer, accept, correct, run, stop
 #   factory.sh requests [--format text|json] [--drop <id>] [--retry <id>]   the requests and their state
-#   factory.sh status [--all] [--story <id>] [--epic <id>] [--usage] [--refusals] [--brief]   what runs, what waits, what comes next; --all: every story and the cost; --refusals: form against substance
+#   factory.sh status [<story>] [--all] [--story <id>] [--epic <id>] [--usage] [--refusals] [--brief]   what runs, what waits, what comes next; --all: every story and the cost; --refusals: form against substance
 #   factory.sh decisions [--story <id>]      the decision inbox
-#   factory.sh lessons [--write] [--issue <lesson>] [--format json]   what repeats across the stories: the lesson
-#                                            candidates; --write asks each one nobody was asked yet as a lesson record
-#                                            in decide; --issue writes the anonymised text of one that goes up
+#   factory.sh answer <record> <option> [--why <words>] | --own "<words>"  [--by <who>] [--applies <stage>]   the person's answer (<record>: the id, e.g. CTX-22-01, not the path)
+#                    written into the record, committed alone, its event in the journal; `refused: …` and exit 1
+#                    for an answered record, an option it does not offer, a record nobody keeps
+#   factory.sh accept <story> [--correct <words>] [--by <who>]   the open acceptance answered: accepted, or the
+#                    correction — then the story carries it and runs again from plan
+#   factory.sh reopen <story>                a delivered story taken back for its answered correction
+#   factory.sh confirm-owned <story>         the person's word that the story a stage changed is as they want it
+#   factory.sh lessons [--write] [--cleanup] [--issue <lesson>] [--format json]   what repeats across the stories: the
+#                                            lesson candidates; --write asks each one nobody was asked yet as a lesson
+#                                            record in decide and drafts a cleanup task per class of open findings in a
+#                                            context at `cleanup.after`; --cleanup lists those classes, writing nothing;
+#                                            --issue writes the anonymised text of one that goes up
 #   factory.sh spec-delta <story> [--format json]  what holds before and after the story
 #   factory.sh spec [--context <c>] [--format md|json]   what holds: each context with its domain model, features,
 #                                            rules and criteria, and the open stories that would change them
@@ -49,11 +65,12 @@
 #                                            flow; svg, mermaid: the flow of --kind drawn — steps, gates, rounds, ways back
 #   factory.sh brief <story> <stage> [--format json]   what the stage is told for the story: its brief, from the
 #                                                     workflow's stages and rules and the profile
-#   factory.sh release <story> [--force]     give up a story's claim on the remote (`claim_remote:`); --force: another's
+#   factory.sh release-claim <story> [--force]   give up a story's claim on the remote (`claim_remote:`); --force:
+#                                            another's (`release` is its earlier name, kept one version)
 #   factory.sh integrate <story>             a published story whose merge request lost the race: delivered again
 #   factory.sh follow [--story <id>] [--process <name>] [--once [--lines <n>]] [--all] [--format text|json]
 #                    what the stage in flight does, one line per tool call, as it happens; --process one
-#                    process (builder, verifier, review-ddd, …), --all every process of a story; starts nothing
+#                    process (builder, verifier, review, …), --all every process of a story; starts nothing
 #   factory.sh discover --check <topic>      the discovery report of one topic against its contract
 #   factory.sh discover --list [--format text|md|json]   every topic, its proposed epics and which are epics
 #   factory.sh help [--format text|md|json]  the factory explained: the flow and where this project stands,
@@ -62,6 +79,7 @@
 #                    same tools; --adopt takes over a copy of a method skill the install did not make; the mode
 #                                            the project has, or the one named
 #   factory.sh verify --story <id> | --fixtures [--group <g>] [--jobs <n>]   observe a delivered story | check the machinery
+#   factory.sh gate <story> <stage>          the project's gate over one stage of one story
 #   factory.sh check [--staged] [--checks "<c> …"] | --parity <config>   for the commit hook and CI
 #
 # `run` exits 0 when the story ran through, 3 when it stopped for a decision, 4 at --max-stages,

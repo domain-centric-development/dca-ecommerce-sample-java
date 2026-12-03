@@ -10,11 +10,16 @@ from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from ..files.story_layout import STORY_FILE, story_files, story_folder
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, factory_home, place, read_profile, resolve_profile, STORY_BRANCH
 from ..git.repository import git, git_blob
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import relative
+from .....sharedkernel.adapter.outgoing.platform.processes import child_environment
 from ..files.journal_files import journal_append
-from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_front_matter, read_text, split_front
+from .....sharedkernel.adapter.outgoing.markdown.front_matter import (
+    MarkdownError, parse_front, read_front_matter, read_text)
 from ....domain.model.claim import Claim, ClaimedFor, ClaimTitle, ClaimTrace, Fate, IdPrefix, Meeting, Worker
 from ....domain.model.epic import EpicId
 from ....domain.model.story import StoryId, StoryStatus
+from ....application.shared.verb_table import said
 
 
 CLAIMS_FILE = "claims.tsv"
@@ -97,10 +102,11 @@ def write_claims(runs: str, claims: typing.Mapping[str, typing.Mapping[str, typi
                  me: typing.Tuple[str, str]) -> None:
     path = claims_path(runs)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        for story, c in sorted(claims.items()):
-            own = "1" if (c["who"], c["host"]) == me else "0"
-            handle.write("\t".join((story, c["who"], c["host"], c["since"], own, c["epic"], c["title"])) + "\n")
+    lines = []
+    for story, c in sorted(claims.items()):
+        own = "1" if (c["who"], c["host"]) == me else "0"
+        lines.append("\t".join((story, c["who"], c["host"], c["since"], own, c["epic"], c["title"])) + "\n")
+    write_utf8(path, "".join(lines))
 
 
 def cached_claims(runs: str) -> typing.Dict[str, typing.Dict[str, typing.Any]]:
@@ -122,14 +128,11 @@ def story_on_ref(cwd: str, ref: str, epics_rel: str, story_id: str) -> typing.Op
         if name.endswith(f"/{story_id}/{STORY_FILE}"):
             code, text = git_blob(cwd, f"{ref}:{name}")
             if code == 0:
-                split = split_front(text + "\n")
-                if split:
-                    front: typing.Dict[str, str] = {}
-                    for line in split[0]:
-                        if ":" in line and not line.startswith((" ", "\t", "-")):
-                            key, value = line.split(":", 1)
-                            front[key.strip()] = value.strip()
-                    return front
+                try:
+                    front, _body = parse_front(text + "\n", f"{ref}:{name}")
+                except MarkdownError:
+                    return None
+                return {key: value for key, value in front.items() if isinstance(value, str)}
     return None
 
 
@@ -145,7 +148,7 @@ def refresh_claims(cwd: str, runs: str, config: typing.Mapping[str, str], target
         return 1
     claims = read_remote_claims(cwd, remote, prefix)
     main = remote_main(remote, target)
-    epics_rel = os.path.relpath(place("epics"), factory_home() or cwd).replace(os.sep, "/")
+    epics_rel = relative(place("epics"), factory_home() or cwd)
     for story, c in list(claims.items()):
         front = story_on_ref(cwd, main, epics_rel, story)
         published = os.path.isfile(os.path.join(evidence_dir(runs, story), PUBLISHED))
@@ -164,7 +167,7 @@ def refresh_claims(cwd: str, runs: str, config: typing.Mapping[str, str], target
     for story, c in sorted(claims.items()):
         if c.get("orphan"):
             say(f"claims: {story} is claimed by {c['who']} ({c['host']}) since {c['since']}, and {remote}/{target} has "
-                f"no such story — an orphan; `factory.sh release {story} --force` takes it away")
+                f"no such story — an orphan; `{said(f'release-claim {story} --force')}` takes it away")
     return 0
 
 
@@ -202,7 +205,7 @@ def claim_story(cwd: str, runs: str, config: typing.Mapping[str, str], target: s
     trailers = f"Factory-Claim: {me[0]} {me[1]} {stamp}\nFactory-Story: {story_id} {epic} {title}"
     tree = git(cwd, "rev-parse", f"{base}^{{tree}}")[1].strip()
     parent = git(cwd, "rev-parse", base)[1].strip()
-    env = dict(os.environ)
+    env = child_environment()
     if not git(cwd, "config", "user.email")[1].strip():
         env.update(GIT_AUTHOR_NAME="dca-factory", GIT_AUTHOR_EMAIL="dca-factory@localhost",
                    GIT_COMMITTER_NAME="dca-factory", GIT_COMMITTER_EMAIL="dca-factory@localhost")
@@ -230,8 +233,7 @@ def claim_story(cwd: str, runs: str, config: typing.Mapping[str, str], target: s
         git(cwd, "branch", f"{STORY_BRANCH}{story_id}", sha)
     folder = evidence_dir(runs, story_id)
     os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, CLAIM_TRAILERS), "w", encoding="utf-8") as handle:
-        handle.write(trailers + "\n")
+    write_utf8(os.path.join(folder, CLAIM_TRAILERS), trailers + "\n")
     fetch_remote(cwd, remote)
     write_claims(runs, read_remote_claims(cwd, remote, prefix), me)
     say(f"claim: {story_id} claimed on {remote} as {prefix}{story_id}")
@@ -276,7 +278,7 @@ def free_id(cwd: str, epics: str, config: typing.Optional[typing.Mapping[str, st
         remote = config["remote"]
         fetch_remote(cwd, remote)
         main = remote_main(remote, target)
-        epics_rel = os.path.relpath(epics, cwd).replace(os.sep, "/")
+        epics_rel = relative(epics, cwd)
         _c, names = git(cwd, "ls-tree", "-r", "--name-only", main, "--", epics_rel.rstrip("/") + "/")
         used |= {n.split("/")[-2] for n in names.splitlines() if n.endswith("/" + STORY_FILE)}
         _c, log = git(cwd, "log", "--format=%B", main)

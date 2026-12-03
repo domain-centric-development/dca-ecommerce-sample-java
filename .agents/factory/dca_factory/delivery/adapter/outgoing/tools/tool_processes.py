@@ -5,9 +5,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shutil
-import signal
-import subprocess
 import sys
 import threading
 import time
@@ -18,6 +15,9 @@ from ..files.stream_records import freeze_stream
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
 from .....sharedkernel.adapter.outgoing.profile.profile_files import place
+from .....sharedkernel.adapter.outgoing.platform.files import open_raw
+from .....sharedkernel.adapter.outgoing.platform.processes import (DEVNULL, Process, TimeoutExpired,
+                                                                    child_environment, spawnable, start, stop_tree)
 from .agents import TOOL, tool_command
 from ....domain.model.reach import Reach, VariableName
 from .streams import stream_limit, usage_lines
@@ -42,34 +42,6 @@ def err(text: str) -> None:
     print(text, file=sys.stderr, flush=True)
 
 
-def stop_group(process: "subprocess.Popen[bytes]", first: typing.Optional[int] = None) -> None:
-    """A tool and what it started, stopped: <first> (TERM by default), then KILL after five seconds."""
-    if os.name == "nt":
-        process.kill()
-        process.wait()
-        return
-    for sig, grace in ((first or signal.SIGTERM, 5), (signal.SIGKILL, 5)):
-        with contextlib.suppress(OSError):
-            os.killpg(process.pid, sig)
-        try:
-            process.wait(timeout=grace)
-            return
-        except subprocess.TimeoutExpired:
-            continue
-
-
-def spawnable(argv: typing.List[str]) -> typing.List[str]:
-    """On Windows a tool found on the PATH may be a script or a `.cmd`, which no process starts by itself."""
-    if os.name != "nt":
-        return argv
-    found = shutil.which(argv[0]) or argv[0]
-    if found.lower().endswith((".cmd", ".bat")):
-        return ["cmd", "/c", found, *argv[1:]]
-    if not found.lower().endswith((".exe", ".com")):
-        return ["sh", found, *argv[1:]]
-    return [found, *argv[1:]]
-
-
 def exit_field(code: int) -> str:
     return "0" if code == 0 else "timeout" if code == TIMED_OUT else "nonzero"
 
@@ -90,6 +62,8 @@ class ToolHost(typing.Protocol):
 
     def guarded_walls(self, story: typing.Optional[str]) -> typing.List[str]: ...
 
+    def checkout_walls(self) -> typing.List[str]: ...
+
     def stage_reach(self, story: typing.Optional[str]) -> Reach: ...
 
     def skill_reach(self) -> typing.List[str]: ...
@@ -100,7 +74,7 @@ class ToolHost(typing.Protocol):
 
     def sleep(self, seconds: float) -> None: ...
 
-    def wait(self, process: "subprocess.Popen[bytes]", timeout: typing.Optional[float] = None) -> int: ...
+    def wait(self, process: "Process[bytes]", timeout: typing.Optional[float] = None) -> int: ...
 
 
 class ToolProcesses:
@@ -115,7 +89,7 @@ class ToolProcesses:
         isolation = os.environ.get("FACTORY_ISOLATION")
         print(f"   tool flags: {self._choice.isolation_flags(tool)}"
               + (f"(FACTORY_ISOLATION={isolation})" if isolation else ""))
-        print(f"   shell allowed: {self._choice.allowed_commands()}")
+        print(f"   shell allowed: {self._choice.allowed_commands(model_stage)}")
         flags, note = self._choice.model_choice(tool, model_stage)
         print(f"   model: {flags}{note}")
 
@@ -168,7 +142,7 @@ class ToolProcesses:
         return True
 
     def invoke_once(self, tool: str, prompt: str, raw: str, stage: str, story: typing.Optional[str]) -> int:
-        """One tool process, as `invoke` starts it."""
+        """One tool process, as `invoke` starts it — a new session of the tool, never one continued."""
         host, choice = self._host, self._choice
         flags, _note = choice.model_choice(tool, stage)
         command = os.environ.get("FACTORY_TOOL_CMD")
@@ -176,8 +150,8 @@ class ToolProcesses:
         # without a secret in its environment (WP-190 E); a request's is the choice's
         allowed = host.stage_reach(story) if choice.reach.builds and hasattr(host, "stage_reach") else choice.reach
         own = TOOL[tool].credentials if tool in TOOL else ()
-        env = {name: value for name, value in os.environ.items()
-               if name in own or allowed.keeps(VariableName(name))}
+        env = child_environment(base={name: value for name, value in os.environ.items()
+                                      if name in own or allowed.keeps(VariableName(name))})
         env.update(FACTORY_WORKER=host.worker, FACTORY_STAGE=stage or "", FACTORY_STORY=story or "",
                    FACTORY_REQUEST=host.request_in_flight)
         if command:
@@ -195,32 +169,33 @@ class ToolProcesses:
         reach = host.skill_reach() if hasattr(host, "skill_reach") else []   # read, never edited (WP-184)
         variables, argv = tool_command(TOOL[tool], model=flags.split(" ", 1)[1] if flags else "",
                                        writable=host.add_dirs, readable=[*host.read_dirs, *reach],
-                                       protected=[*host.protected_dirs(), *reach], allowed=choice.allowed_commands(),
+                                       protected=[*host.protected_dirs(), *reach], allowed=choice.allowed_commands(stage),
                                        effort=level,
                                        offline=allowed.offline, web=allowed.researches,
-                                       guarded=host.guarded_walls(story) if hasattr(host, "guarded_walls") else [])
+                                       guarded=host.guarded_walls(story) if hasattr(host, "guarded_walls") else [],
+                                       walled=host.checkout_walls() if hasattr(host, "checkout_walls") else [])
         env.update(variables)
-        return self.tool_process(spawnable(argv + [prompt]), env, raw, stdin=subprocess.DEVNULL, stage=stage)
+        return self.tool_process(spawnable(argv + [prompt]), env, raw, stdin=DEVNULL, stage=stage)
 
     def tool_process(self, argv: typing.List[str], env: typing.Mapping[str, str], raw: str,
                      stdin: typing.Optional[int], stage: str) -> int:
         """A tool started in a session of its own, so a time limit or an interrupt stops it with what it started."""
         flush()
-        with open(raw, "wb") as out:
+        with open_raw(raw, "wb") as out:
             try:
-                process = subprocess.Popen(argv, env=env, stdin=stdin, stdout=out, start_new_session=os.name != "nt")
+                process = start(argv, env=env, stdin=stdin, stdout=out, group=True)
             except OSError as error:
                 err(f"factory: the tool could not be started — {error}")
                 return 127
             try:
                 return self._host.wait(process, timeout=self._host.timeout or None)
-            except subprocess.TimeoutExpired:
-                stop_group(process)
+            except TimeoutExpired:
+                stop_tree(process)
                 err(f"factory: stage '{stage}' ran past its time limit of {self._host.timeout}s (FACTORY_STAGE_TIMEOUT, "
                     f"the profile's stageTimeout:) — the tool was stopped.")
                 return TIMED_OUT
             except KeyboardInterrupt:
-                stop_group(process, signal.SIGINT)
+                stop_tree(process, interrupt=True)
                 raise Stopped(SIGNAL_EXITS["SIGINT"])
 
     def record_usage(self, story: typing.Optional[str], stage: str, tool: str, raw: str, seconds: typing.Optional[int] = None,
@@ -238,8 +213,9 @@ class ToolProcesses:
             fields += f"\tseconds={seconds}"
         if fmt != "none" and len(lines) > 1:
             print("\n".join(lines[1:]))
-        self._host.journal_line(story, f"{utc()}\tusage\t{stage}\ttool={tool}"
-                                + (f"\trequest={request}" if request else "") + f"\t{fields}")
+        # every process is a session of its own, so what it reports is its stage's alone
+        line = f"{utc()}\tusage\t{stage}\ttool={tool}" + (f"\trequest={request}" if request else "") + f"\t{fields}"
+        self._host.journal_line(story, line)
         # what only the stream says — a shared window's parts, the denied calls — goes into the journal now (WP-150)
         if story and os.path.isfile(raw):
             with contextlib.suppress(OSError, GateError, ValueError):

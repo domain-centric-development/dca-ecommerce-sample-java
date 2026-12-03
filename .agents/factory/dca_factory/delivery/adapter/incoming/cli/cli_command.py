@@ -33,11 +33,11 @@ What factory.sh and a stage read through here instead of parsing a file itself:
 
     factory-cli.py --get <key>                the profile's value for one key ("" when absent)
     factory-cli.py --command-heads            the first word of every command the profile declares
-    factory-cli.py --carriers                 the skills the profile names as carriers, reviewers, knowledge
+    factory-cli.py --carriers                 the skills the profile names as carriers (and review), knowledge
     factory-cli.py --carrier-lines            those keys with their values, one `key value` per line
     factory-cli.py --model <tool> <stage>     `model.<tool>.<stage>`, else `model.<tool>`, else ""
     factory-cli.py --verdict <story>          the judge's verdict of that story, or ""
-    factory-cli.py --needs-human <file>       the decision ids a stage file's `## needs-human` names,
+    factory-cli.py --needs-human <file>       the decision ids a hand-over's block asks (`needs_human:`),
                                               `<id>\\t<stage>` per line; exit 1 when it asks nobody
     factory-cli.py --open-decisions <story>   the records that name the story and carry no answer
 
@@ -55,6 +55,7 @@ import typing
 from ....application.decisions.list_decisions import UNREADABLE, record_waits
 from .....contract import CONTRACT, VERSION
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
 from .....sharedkernel.adapter.outgoing.profile.profile_files import (
     DEFAULTS, place, PROFILE_FILE, read_profile, resolve_profile, set_places)
 from ....application.description.show_part import ShowPartQuery
@@ -102,15 +103,16 @@ from .story_view import render_story_md, render_story_text, stage_caption, stage
 from .epic_view import render_epic_md, render_epic_text
 from .schedule_view import schedule_lines, start_lines
 from .help_view import render_help_md, render_help_text
-from ....application.delivery.pipeline_workflow import workflow
+from ....application.shared.pipeline_workflow import workflow
 
-from . import checkout_commands, delivery_commands, root, session_commands, upkeep_commands
+from . import checkout_commands, delivery_commands, root, session_commands, upkeep_commands, verb_commands
 from .common import placed
 from .question_command import stages_shell
 from .delivery_commands import owned_confirm, reopen, deliver_by_hand, claim_command, undeliver_branch, prove
 from .backlog_commands import backfill_created
-from .lifecycle_commands import up_command, down_command, serve_command
+from .lifecycle_commands import up_command, drain_command, down_command, serve_command
 from .requests_commands import request_command, requests_command
+from ....application.shared.verb_table import said
 
 
 Model = typing.Dict[str, typing.Any]
@@ -127,7 +129,7 @@ def resolve(epics: str, argument: str) -> int:
         return 0
     if resolved.meaning is ArgumentMeaning.UNKNOWN:
         known = [story.value for story in resolved.known]
-        print(f"unknown {resolved.word} — no story by that id under {epics.replace(os.sep, '/')}/"
+        print(f"unknown {resolved.word} — no story by that id under {posix(epics)}/"
               + (f"; the backlog has: {', '.join(known)}" if known else "; the backlog has no story yet")
               + ". A wish takes more than one word.")
         return 2
@@ -312,11 +314,11 @@ def foreign_claim_lines(claims: typing.Sequence[Model]) -> typing.List[str]:
     lines = []
     if held:
         lines.append(f"claimed by other factories: {', '.join(held)} — not built here; "
-                     f"`factory.sh release <story> --force` takes a stale one away")
+                     f"`{said('release-claim <story> --force')}` takes a stale one away")
     for c in claims:
         if c["kind"] == "orphan":
             lines.append(f"orphan claim {c['story']} — this checkout has no such story; "
-                         f"`factory.sh release {c['story']} --force`")
+                         f"`{said('release-claim ' + c['story'] + ' --force')}`")
     collisions = [f"{c['story']} — another factory claimed it for \"{c['title']}\"" for c in claims
                   if c["kind"] == "collision"]
     if collisions:
@@ -573,12 +575,14 @@ def worker_command(argv: typing.Sequence[str]) -> int:
 
 
 LIFECYCLE = {"--request": request_command, "--requests": requests_command, "--work-request": request_main,
-             "--up": up_command, "--down": down_command, "--serve": serve_command, "--worker": worker_command}
+             "--up": up_command, "--drain": drain_command, "--down": down_command, "--serve": serve_command, "--worker": worker_command}
 
 
 def main(argv: typing.Sequence[str]) -> int:
     if argv[:1] == ["--run"]:                    # `factory.sh run` once its checks passed: the runner itself
         return run_main(argv[1:])
+    if argv[:1] == ["--verb"]:                   # the verbs dcf shares (WP-237)
+        return verb_commands.verb_main(argv[1:])
     lifecycle = LIFECYCLE.get(argv[0]) if argv else None
     if lifecycle:                                # the factory as a process, its requests and its page (WP-91)
         return lifecycle(argv[1:])
@@ -590,7 +594,7 @@ def main(argv: typing.Sequence[str]) -> int:
     parser.add_argument("--follow", action="store_true",
                         help="print what the stage in flight does, one line per tool call, as it happens (--once: the last lines and exit)")
     parser.add_argument("--once", action="store_true", help="with --follow: print the newest output's last lines and exit")
-    parser.add_argument("--process", help="with --follow: only that process's output — builder, verifier, review-ddd, plan, …")
+    parser.add_argument("--process", help="with --follow: only that process's output — builder, verifier, review, plan, …")
     parser.add_argument("--request", help="with --follow: the output of that request's process")
     parser.add_argument("--all", dest="every", action="store_true",
                         help="with --follow --story: every process of the story, in the order they began, and exit; "
@@ -688,9 +692,9 @@ def main(argv: typing.Sequence[str]) -> int:
     parser.add_argument("--findings", action="store_true",
                         help="the judge's confirmed findings that did not block, open ones first, from <story>/findings.md")
     parser.add_argument("--perspectives", action="store_true",
-                        help="the judge's perspectives with their carriers, one `<name>\t<carrier>` per line")
+                        help="the judge's perspectives with the rule set each carries (empty for a built-in pass without one), one `<name>\t<rule set>` per line")
     parser.add_argument("--carriers", action="store_true",
-                        help="the skills the profile names as carrier, reviewer or knowledge, one per line")
+                        help="the skills the profile names as carriers (with review where a stage that writes the change carries one) or knowledge, one per line")
     parser.add_argument("--carrier-lines", action="store_true", help="those keys with their values, `key value` per line")
     parser.add_argument("--model", nargs=2, metavar=("TOOL", "STAGE"),
                         help="the profile's model for that tool and stage (model.<tool>.<stage>, else model.<tool>)")
@@ -712,6 +716,9 @@ def main(argv: typing.Sequence[str]) -> int:
     parser.add_argument("--contract", metavar="STAGE",
                         help=f"the exact shape the gate holds that stage's file to ({', '.join(s.value for s in workflow().order(StoryKind.STORY))}), or "
                              "review or glossary, from the gate's own constants, and exit")
+    parser.add_argument("--repeats", metavar="STORY",
+                        help="the lines the story's change added that stand twice or more in the project — for the tidy stage to lift "
+                             "into one place")
     parser.add_argument("--files-skeleton", nargs=2, metavar=("STORY", "STAGE"),
                         help="write the test, build or tidy hand-over's file list from what the tree changed "
                              "(the file's skeleton when it is missing, the missing paths when the stage wrote it)")
@@ -775,6 +782,13 @@ def main(argv: typing.Sequence[str]) -> int:
             return 2
         print(text)
         return 0
+    if args.repeats:
+        found = root.wiring.repeats(cwd, args.runs, args.repeats)
+        for said, count, paths in found:
+            print(f"{count}x  {said}\n    in {', '.join(paths)}")
+        print(f"repeats: {len(found)} line(s) the change added more than once" if found
+              else "repeats: no line the change added stands twice")
+        return 0
     if args.files_skeleton:
         return delivery_commands.skeleton(cwd, args.runs, Skeleton.FILES, args.files_skeleton[0], args.files_skeleton[1])
     if args.plan_skeleton:
@@ -793,15 +807,15 @@ def main(argv: typing.Sequence[str]) -> int:
     if args.command_heads:
         return answer(profile_path, Question.COMMAND_HEADS)
     if args.findings:
-        found = root.wiring.list_findings(cwd, args.epics, args.runs).execute(ListFindingsQuery())
-        rows = found["rows"]
+        listed = root.wiring.list_findings(cwd, args.epics, args.runs).execute(ListFindingsQuery())
+        rows = listed["rows"]
         if not rows:
             print("factory: no open finding — the judges confirmed nothing that did not block, or every row is closed")
             return 0
         for row in rows:
             print(f"{row['story']}\t{row['severity']}\t{row['where']}\t"
                   + (f"{row['plain']} — {row['defect']}" if row["plain"] else row["defect"]))
-        print(f"factory: {len(rows)} open finding(s); set Status to done or wont-fix in the story's {found['name']} "
+        print(f"factory: {len(rows)} open finding(s); set Status to done or wont-fix in the story's {listed['name']} "
               f"or the project's file under product/findings/")
         return 0
     if args.perspectives:

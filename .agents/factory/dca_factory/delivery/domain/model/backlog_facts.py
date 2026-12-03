@@ -9,7 +9,8 @@ from .decision_record import RecordId
 from .epic import EpicId
 from .profile_facts import ProfileText
 from .stage import StageName
-from .story_state import Detail, HandOverText
+from .hand_over import HandOverBlock
+from .story_state import Detail
 from .story_words import Count, EventName, Place
 
 
@@ -61,13 +62,16 @@ class EpicFacts(Value):
 
 
 class HandOverAsk(Value):
-    """A stage's hand-over as the decisions check reads it: its text, and the records its `## needs-human` names —
-    None where it escalates nothing, none where it escalates without naming one."""
+    """A stage's hand-over as the decisions check reads it: its block — the records it asks (None where it asks
+    nobody, none where an older hand-over's question named no record), the answers it applied."""
 
     stage: StageName
     place: Place
-    text: HandOverText
-    asks: typing.Optional[typing.Tuple[RecordId, ...]]
+    block: HandOverBlock
+
+    @property
+    def asks(self) -> typing.Optional[typing.Tuple[RecordId, ...]]:
+        return self.block.asks
 
 
 class DecisionsFacts(Value):
@@ -79,21 +83,14 @@ class DecisionsFacts(Value):
     unreadable: typing.Optional[Detail] = None
 
 
-class DecidedRecord(Value):
-    """An answered decision about tests: the stage that asked it, and its text."""
-
-    record: RecordId
-    stage: typing.Optional[StageName]
-    text: Detail
-
-
 class ProposalFacts(Value):
-    """The terms the plan proposed, whether the project keeps a glossary, and the terms neither in one nor named
-    open."""
+    """The terms the plan proposed, whether the project keeps a glossary, the terms neither in one nor named
+    open, and the lines under `## Glossary proposals` that are no proposal of the form the plan's contract prescribes."""
 
     proposed: Count
     _has_glossary: bool
     missing: typing.Tuple[Detail, ...]
+    unread: typing.Tuple[Detail, ...] = ()
 
     @property
     def has_glossary(self) -> bool:

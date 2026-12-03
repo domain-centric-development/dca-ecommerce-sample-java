@@ -11,7 +11,7 @@ from ..shared.pending import mark_pending
 from ..shared.decision_inbox import DecisionInbox, Facts
 from ..shared.requests import PENDING, RequestStore, place_of
 from ..shared.story_repository import StoryRepository
-from ..shared.actions import Action, make_action, NamesStory, offered
+from ..shared.actions import Action, make_action, NamesStory, offered, RUNNER
 from ..status.texts import parse_time
 from ...domain.model.decision_record import DecisionState, SETTLES_ALONE
 from ...domain.model.story_words import Detail
@@ -63,25 +63,31 @@ class ListDecisionsUseCase(ListDecisionsInputPort):
                 continue
             if query.story and facts["story"] != query.story:
                 continue
-            state, answer = facts["state"], facts["answer"]
-            given = f" → {answer.get('answer')} ({answer.get('by')})" if DecisionState(state).answered else ""
-            if facts["kind"] == "lesson" and DecisionState(state).answered:
-                given += lesson_written(facts["options"], answer)
-            record: Model = dict(rank=RANKS[state], id=facts["id"], state=state, kind=facts["kind"],
-                                 story=facts["story"], stage=facts["stage"], asked=parse_time(facts["asked"]),
-                                 text=facts["title"] + given, options=facts["options"],
-                                 recommended=facts["recommended"], path=facts["path"], sections=facts["sections"],
-                                 place=place_of(facts.get("request") or ""))
-            record["actions"] = mark_pending(record_actions(record, self._stories.names_story)
-                                             if record_waits(state) else [], pending)
-            records.append(record)
+            records.append(inbox_record(facts, self._stories.names_story, pending))
         records.sort(key=lambda r: (r["rank"], r["id"]))
         waiting = [r for r in records if (record_waits(r["state"]) or r["state"] == UNREADABLE)]
-        # what a person does with the first record that waits: the inbox skill, or the answer written by hand
+        # what a person does with the first record that waits: the inbox skill, or the verb in a shell
         how = make_action(self._stories.names_story, skill="/factory-decisions",
-                          shell=f"write the answer into {waiting[0]['path']} under `## Answer`") if waiting else None
+                          shell=f"{RUNNER} answer {waiting[0]['id']} <option> --why \"<your words>\"") if waiting else None
         return dict(project=self._inbox.project_name(), story=query.story, records=records, waiting=len(waiting),
                     store=self._inbox.where(), how=how)
+
+
+def inbox_record(facts: Facts, names_story: NamesStory, pending: typing.Sequence[Facts]) -> Model:
+    """One readable record as the inbox shows it — with the tab it is answered on and, an open one, what a person can
+    answer to it."""
+    state, answer = facts["state"], facts["answer"]
+    given = f" → {answer.get('answer')} ({answer.get('by')})" if DecisionState(state).answered else ""
+    if facts["kind"] == "lesson" and DecisionState(state).answered:
+        given += lesson_written(facts["options"], answer)
+    request = str(facts.get("request") or "")
+    record: Model = dict(rank=RANKS[state], id=facts["id"], state=state, kind=facts["kind"],
+                         story=facts["story"], stage=facts["stage"], asked=parse_time(facts["asked"]),
+                         text=facts["title"] + given, options=facts["options"],
+                         recommended=facts["recommended"], path=facts["path"], sections=facts["sections"],
+                         place=place_of(request), request=request)
+    record["actions"] = mark_pending(record_actions(record, names_story) if record_waits(state) else [], pending)
+    return record
 
 
 #: Whom a lesson's place waits for, as its option says it: `(written by <skill>)`, or an issue text a person sends.
@@ -121,5 +127,5 @@ def record_actions(record: Facts, names_story: NamesStory) -> typing.List[Action
                           note=(("the factory's count recommends it" if record["kind"] == "lesson"
                                  else "the stage's recommendation") if o["key"] == record["recommended"] else ""))
                      for o in record["options"]],
-                   make_action(names_story, text="Your answer, in your words", skill=f"{head}: answer",
+                   make_action(names_story, text="Your answer — an option, or in your own words where none says it", skill=f"{head}: answer",
                                label="answer"))

@@ -14,7 +14,15 @@ traits:
 - suite
 commands:
 - architecture
+- lint
 - format
+shell:
+- git show
+carries:
+- brief
+- needs_human
+- contradiction
+- applied
 ---
 
 # integrate
@@ -37,14 +45,18 @@ Make both changes true — never pick one.
 <!-- rule: STAGE-INTEGRATE-1 -->
 <!-- rule: STAGE-INTEGRATE-2 -->
 <!-- rule: STAGE-INTEGRATE-3 -->
-<!-- rule: STAGE-INTEGRATE-4 -->
 <!-- rule: STAGE-INTEGRATE-5 -->
-<!-- rule: STAGE-INTEGRATE-6 -->
 <!-- rule: STAGE-INTEGRATE-7 -->
 
 ## The integrate file
 
 ```markdown
+---
+brief: <digest>                   (the runner writes it; keep it)
+needs_human:                      (a `- <story>-<nn>` line per decision record — only when the run must stop)
+contradiction:                    (only when the specification contradicting itself is why you ask)
+applied:                          (a `- <story>-<nn>` line per answered record you applied)
+---
 # Integrate — <story id>
 
 | File | The story changed | The main line changed | How both hold |
@@ -53,7 +65,3 @@ Make both changes true — never pick one.
 
 One row per conflicted file. No gate outcome here.
 
-## Do not
-
-<!-- rule: STAGE-INTEGRATE-NOT1 -->
-<!-- rule: STAGE-INTEGRATE-NOT2 -->

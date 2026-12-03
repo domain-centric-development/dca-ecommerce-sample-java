@@ -14,12 +14,30 @@ traits:
 - lists
 - guarded
 - suite
+- writes
 - in_order
 commands:
 - architecture
+- lint
 - format
 sizes:
 - build.md
+takes:
+  code-defect: story task
+  test-defect: task
+  weak-test: task
+raises:
+- test-defect
+shell:
+- git rm
+- git mv
+carries:
+- brief
+- needs_human
+- contradiction
+- applied
+- back
+- causes
 ---
 
 # build
@@ -30,7 +48,7 @@ Writes the production code that turns the story's red tests green, with the smal
 
 Read what every stage is told first (its file: in the prompt).
 
-Input, nothing else: the story, `plan.md`, `tests.md` (in `.dca-factory/runs/<story>/`), `## Look and feel` and
+Input, nothing else: the story, `plan.md` with its `amendments.md`, `tests.md` (in `.dca-factory/runs/<story>/`), `## Look and feel` and
 `## Qualities` of `product/overview.md` (or `product:`), in a repeat round the gate or judge report. Open the plan's
 and the tests' `## Files` first; search the tree only for the rest.
 Output: the production code and `.dca-factory/runs/<story>/build.md`.
@@ -40,14 +58,9 @@ Output: the production code and `.dca-factory/runs/<story>/build.md`.
 <!-- rule: STAGE-BUILD-1 -->
 <!-- rule: STAGE-BUILD-1A -->
 <!-- rule: STAGE-BUILD-2 -->
-<!-- rule: STAGE-BUILD-3 -->
 <!-- rule: STAGE-BUILD-4 -->
 <!-- rule: STAGE-BUILD-4A -->
-<!-- rule: STAGE-BUILD-5 -->
-<!-- rule: STAGE-BUILD-6 -->
-<!-- rule: STAGE-BUILD-7 -->
 <!-- rule: STAGE-BUILD-8 -->
-<!-- rule: STAGE-BUILD-9 -->
 
 ## Ask, do not recall
 
@@ -58,36 +71,36 @@ Output: the production code and `.dca-factory/runs/<story>/build.md`.
 `carrier.build: <name>`: use that skill or agent; none in this tool → do the stage as written here and say so in your
 file. `carrier.guard:` applies to every file you write; `carrier.frontend:` to every page, template, stylesheet and
 client script.
+A skill under *The skills you load* whose rules carry ids (`{#<skill>/<slug>}`) is a rule set: the review checks
+the change against the rule sets of the stages that write it — write by yours.
 
 ## The build file
 
 ```markdown
+---
+brief: <digest>                   (the runner writes it; keep it)
+needs_human:                      (a `- <story>-<nn>` line per decision record — only when the run must stop)
+contradiction:                    (only when the specification contradicting itself is why you ask)
+applied:                          (a `- <story>-<nn>` line per answered record you applied)
+back:                             (a refusal class the stage table sends elsewhere — `## Where a finding goes`)
+causes:                           (a `- <why the failure could happen, and where it is fixed>` line per fix of a round)
+---
 # Build — <story id>
 
 ## Changed
 | File | Why |
-(one row per file this stage changed — the gate checks the table against the files the pipeline
-recorded as changed, and the next stages read these files first. The rows' first column is the
-pipeline's: run `factory-cli.py --files-skeleton <story> build` when your changes are done — it creates
-the file with every changed file as a row, or adds the missing rows to a file you wrote first — and
-fill in the why)
+(one row per file this stage changed — the next stages read these files first. The rows' first column
+is the pipeline's: the gate adds a row for every file the pipeline recorded as changed that no row names,
+before it checks the table — never type the list; write the why for each row)
 
 ## Deviations from the plan
 - <element>: <what differed and why>        (omit when there were none — "the plan held" is one word,
                                              not a restatement of its design notes)
-
-## needs-human                    (only when the specification contradicts itself — otherwise leave it out)
-decision: <story>-<nn>
-contradiction: <the criterion, the plan line and the test that cannot all hold>
 ```
 
 That is the whole file: no criteria restated, no gate outcome; no hand-over edited after the gate ran.
 
 ## Do not
 
-<!-- rule: STAGE-BUILD-NOT1 -->
-<!-- rule: STAGE-BUILD-NOT2 -->
 <!-- rule: STAGE-BUILD-NOT3 -->
 <!-- rule: STAGE-BUILD-NOT4 -->
-<!-- rule: STAGE-BUILD-NOT5 -->
-<!-- rule: STAGE-BUILD-NOT6 -->

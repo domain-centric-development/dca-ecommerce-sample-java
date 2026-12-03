@@ -2,6 +2,8 @@
 id: STAGE-JUDGE-6A
 part: told
 why: a review kept finding old code and new instances of one defect round after round, and the story never converged
+origin: 663a097e
+held_by: GATE-JUDGE-CLASS
 stages:
 - judge
 section: Do
@@ -13,6 +15,7 @@ order: 10
 6a. **Name the class, find every instance, judge what the round changed.** Each defect row names, from the lists,
    what has to change (`Target`: story, plan, code, test, docs, glossary, profile), the kind of correction (`Type`:
    assignment, checking, algorithm, interface, relationship, timing, documentation, duplication, naming, dead-code,
+   symptom-fix — a cause hidden, not fixed —,
    comment, traceability — test, scenario and criterion not leading to one another —, domain-concept, domain-boundary,
    domain-invariant, domain-term) and `Qualifier` (missing, incorrect,
    extraneous) — the lessons count them (`GATE-JUDGE-CLASS`); `Defect` still opens with the class in a word or two

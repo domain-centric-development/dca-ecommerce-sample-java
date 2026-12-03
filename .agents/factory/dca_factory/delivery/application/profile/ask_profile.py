@@ -8,6 +8,7 @@ import typing
 
 from ....building_blocks import UseCase
 from ....sharedkernel.application.profile_source import ProfileSource
+from ..shared.rule_skills import RuleSkills
 from .profile_rules import carrier_lines, carriers, command_heads, model_for, perspectives_of
 
 
@@ -19,7 +20,7 @@ class Question(enum.Enum):
     COMMAND_HEADS = "command-heads"     # the first word of every declared command
     CARRIERS = "carriers"               # the skills it names, without a plugin prefix
     CARRIER_LINES = "carrier-lines"     # the keys that name a skill, with the skill
-    PERSPECTIVES = "perspectives"       # the judge's perspectives with their carriers
+    PERSPECTIVES = "perspectives"       # the judge's perspectives with the rule set each carries
 
 
 @dataclasses.dataclass(frozen=True)
@@ -35,8 +36,9 @@ class AskProfileInputPort(UseCase[AskProfileQuery, typing.Tuple[str, ...]], typi
 
 
 class AskProfileUseCase(AskProfileInputPort):
-    def __init__(self, profiles: ProfileSource) -> None:
+    def __init__(self, profiles: ProfileSource, rule_skills: RuleSkills) -> None:
         self._profiles = profiles
+        self._rule_skills = rule_skills
 
     def execute(self, query: AskProfileQuery) -> typing.Tuple[str, ...]:
         profile = self._profiles.profile()
@@ -50,4 +52,4 @@ class AskProfileUseCase(AskProfileInputPort):
             return tuple(carriers(profile))
         if query.question is Question.CARRIER_LINES:
             return tuple(f"{key} {value}" for key, value in carrier_lines(profile))
-        return tuple(f"{name}\t{carrier}" for name, carrier in perspectives_of(profile))
+        return tuple(f"{name}\t{carrier}" for name, carrier in perspectives_of(profile, self._rule_skills.declaring()))

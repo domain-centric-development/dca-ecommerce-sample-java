@@ -10,9 +10,10 @@ import typing
 from ...domain.model.stage import Stage, StageName, StoryKind, Trait
 from ...domain.model.story import Story
 from ...domain.model.profile_facts import ContractNumber
-from ...domain.model.story_words import Place, ScenarioKey, Selector, SELECTOR_FORM
-from ...domain.model.suite_run import CommandKey, Expectation, Requirement, RunState, TestOutcome
+from ...domain.model.story_words import Count, Place, ScenarioKey, Selector, SELECTOR_FORM
+from ...domain.model.suite_run import CommandKey, Expectation, Requirement, RunState, TestOutcome, TestRun
 from ...domain.model.test_facts import MappedTest
+from ...domain.model.test_identity import ProofKind
 from ...domain.model.story_state import Detail
 from ...domain.model.verdict import CheckName, Finding, FindingState, Findings, Said
 from ...domain.gateway.stage_evidence import StageEvidence
@@ -20,11 +21,13 @@ from ...domain.service.break_checks import (
     BreakChecks, BreakOutcome, BreakResult, missing_break, NOTHING_WRITTEN, reproof_uncompiled, RuleProof)
 from ...domain.service.design_checks import DesignChecks
 from ...domain.service.kept_checks import KeptChecks
+from ...domain.service.test_checks import TestChecks
 from ...domain.model.suite import SuiteJudged
 from ...domain.model.test_verdicts import BreakProof, TestsJudged
-from ..shared.stage_runs import Located, Mapping, StageRuns, WholeRuns
+from ..shared.stage_runs import Located, Mapping, StageRuns, Titles, WholeRuns
 from .check_stage import check, Run, Verdict
-from .stage_checks import read_table, table_tests
+from .stage_checks import mapped, read_table, red, table_tests
+from ..shared.pipeline_workflow import workflow
 
 COMPILES = CheckName("compiles")
 #: The contract that holds an adoption's rules' tests to green beside its scenarios, and the one that proves every
@@ -32,6 +35,11 @@ COMPILES = CheckName("compiles")
 ADOPTED_RULES_CONTRACT = ContractNumber(24)
 INVARIANT_BREAKS_CONTRACT = ContractNumber(25)
 OUTSIDE = "outside the table"
+
+
+def titles_of(story: Story) -> Titles:
+    """{scenario key: its title} of the story — what a test that proves a scenario may be reported under."""
+    return {t.key.value: t.title.value for t in story.content.titles}
 
 
 def findings_of(probe: Verdict, check_name: str, about: typing.Optional[str] = None) -> Findings:
@@ -43,33 +51,35 @@ def findings_of(probe: Verdict, check_name: str, about: typing.Optional[str] = N
 def test_state(result: Verdict, runs: StageRuns, profile: typing.Mapping[str, typing.Any], mapping: Mapping,
                expected: str, located: typing.Optional[Located] = None, story: typing.Optional[str] = None,
                guard: bool = False, whole_for: typing.Iterable[str] = (),
-               red_proof: typing.Optional[typing.Tuple[Story, StageEvidence]] = None) -> WholeRuns:
+               red_proof: typing.Optional[typing.Tuple[Story, StageEvidence]] = None,
+               titles: typing.Optional[Titles] = None) -> typing.Tuple[WholeRuns, typing.Optional[TestRun]]:
     """Expected 'red': every mapped test must fail; 'green': all must pass (`TestsJudged.of`) — the tests run first,
-    their outcomes judged against the red ledger. A break proof the judgement asks for is run here; a test it proves
-    counts as red, one it does not keeps its earlier proof. Returns the commands run whole, so the suite check reads
-    them rather than running them again. `red_proof` — the story and its evidence — holds a green run's tests to the
-    versions seen red."""
+    each identified in the reports by its name or its scenario's title (`titles`), their outcomes judged against the
+    red ledger. A break proof the judgement asks for is run here; a test it proves counts as red, one it does not keeps
+    its earlier proof. Returns the commands run whole, so the suite check reads them rather than running them again,
+    and the run, so the title check reads how the reports named each test. `red_proof` — the story and its evidence —
+    holds a green run's tests to the versions seen red."""
     located = located or {}
+    titles = titles or {}
     if (profile.get("e2eTest") or profile.get("test")) and not mapping:
-        return {}
-    test_run, whole_runs = runs.tests(mapping or {}, located, whole_for)
+        return {}, None
+    test_run, whole_runs = runs.tests(mapping or {}, located, whole_for, titles)
     ledger = runs.ledger(story, expected == "red", located)
     judged = TestsJudged.guarding(test_run, ledger) if guard and expected == "green" \
         else TestsJudged.of(Expectation(expected), test_run, ledger)
-    now_red, kept = {s.value for s in judged.now_red}, {}
+    failed_now = {o.selector.value for o in test_run.items if isinstance(o, TestOutcome) and o.state is RunState.FAILED}
+    proofs = {s.value: (ProofKind.RED if s.value in failed_now else ProofKind.CARRIED) for s in judged.now_red}
     for item in judged.items:
         if not isinstance(item, BreakProof):
             result.take((item,))
             continue
         probe = Verdict()
-        break_proof(probe, runs, profile, story or "", item.selector.value, item.key.value, located)
+        break_proof(probe, runs, profile, story or "", item.selector.value, item.key.value, located, titles=titles)
         result.entries.extend(probe.entries)
         if not probe.failed:
-            now_red.add(item.selector.value)
-        else:
-            # The earlier proof stands for the version it was taken against; losing it would make the next run treat
-            # this test as one never seen red, which no break can repair.
-            kept[item.selector.value] = runs.digests(story).get(item.selector.value)
+            proofs[item.selector.value] = ProofKind.BREAK
+        # A break that failed takes nothing back: the ledger is appended to, so the earlier proof stands for the
+        # version it was taken against.
     failed = [m for state, c, m in result.entries if state == FindingState.FAIL.value and c.startswith("tests-")]
     for outcome in test_run.items:
         selector = outcome.selector.value if isinstance(outcome, TestOutcome) else ""
@@ -77,34 +87,34 @@ def test_state(result: Verdict, runs: StageRuns, profile: typing.Mapping[str, ty
                 and any(m.startswith(selector + " ") or m.startswith(selector + ":") for m in failed):
             result.failing_tests.append(selector)
     if not test_run.has_command:
-        return whole_runs
+        return whole_runs, test_run
     if expected == "red":
-        # A test this run could not judge — not compiled, not in a report, skipped — says nothing about its red: an
-        # earlier entry stays, or a run that broke on something else would leave it as one never seen red.
-        earlier = runs.digests(story)
-        for outcome in test_run.items:
-            if isinstance(outcome, TestOutcome) and outcome.state not in (RunState.PASSED, RunState.FAILED) \
-                    and outcome.selector.value in earlier and outcome.selector.value not in now_red:
-                kept.setdefault(outcome.selector.value, earlier[outcome.selector.value])
-        runs.write_ledger(story, now_red, located, kept)
+        # What this run proved is appended; a test it could not judge — not compiled, not in a report, skipped —
+        # leaves every earlier entry as it was (one writer, append-only: WP-243 #23).
+        runs.prove(story, sorted(proofs.items()), located)
     elif ledger.present and red_proof is not None:
         tests = tuple(MappedTest(ScenarioKey(""), Selector(selector), Place(path), None, None)
                       for selector, path in located.items() if path)
-        result.take(KeptChecks.red_proof(red_proof[0], StageName(""), tests, red_proof[1]))
-    return whole_runs
+        result.take(KeptChecks(workflow()).red_proof(red_proof[0], StageName(""), tests, red_proof[1]))
+    return whole_runs, test_run
 
 
 def run_break(runs: StageRuns, profile: typing.Mapping[str, typing.Any], copy: str, scratch: str, patch: str,
-              selector: str, key: str, located: Located) -> BreakResult:
+              selector: str, key: str, located: Located, titles: typing.Optional[Titles] = None) -> BreakResult:
     """One break on a scratch copy the caller made: applied, the one test run, taken back — so the next break on the
-    same copy builds on what this one compiled."""
+    same copy builds on what this one compiled. A run stopped at the break's limit is red: the test did not pass
+    under its break."""
     code, said = runs.apply(copy, scratch, patch)
     if code != 0:
         return BreakResult(BreakOutcome.UNAPPLIED, Detail(said[:200]))
     try:
         probe = Verdict()
+        runs.stopped(copy)
         test_state(probe, runs.on(copy), profile, {key: [selector]}, "red",
-                   {selector: located[selector]} if located.get(selector) else {})
+                   {selector: located[selector]} if located.get(selector) else {}, titles=titles)
+        limit = runs.stopped(copy)
+        if limit is not None:
+            return BreakResult.hung(Count(limit))
         return BreakResult.of(findings_of(probe, "tests-red"))
     finally:
         runs.apply(copy, scratch, patch, reverse=True)
@@ -112,15 +122,15 @@ def run_break(runs: StageRuns, profile: typing.Mapping[str, typing.Any], copy: s
 
 def break_proof(result: Verdict, runs: StageRuns, profile: typing.Mapping[str, typing.Any], story: str,
                 selector: str, key: str, located: Located,
-                copied: typing.Optional[typing.Tuple[str, str]] = None) -> None:
+                copied: typing.Optional[typing.Tuple[str, str]] = None, titles: typing.Optional[Titles] = None) -> None:
     """A test green without ever being seen red, held to its break (`BreakResult.proof`)."""
     patch = runs.patch(story, selector)
     outcome = None
     if patch and copied:
-        outcome = run_break(runs, profile, copied[0], copied[1], patch, selector, key, located)
+        outcome = run_break(runs, profile, copied[0], copied[1], patch, selector, key, located, titles)
     elif patch:
         with runs.scratch() as (copy, scratch):
-            outcome = run_break(runs, profile, copy, scratch, patch, selector, key, located)
+            outcome = run_break(runs, profile, copy, scratch, patch, selector, key, located, titles)
     result.take((outcome.proof(Selector(selector), Detail(key)) if outcome is not None
                  else missing_break(Selector(selector), Detail(key), Place(runs.patch_place(story, selector))),))
 
@@ -178,9 +188,10 @@ def compiles(result: Verdict, runs: StageRuns, profile: typing.Mapping[str, typi
 
 
 def reproof(result: Verdict, runs: StageRuns, profile: typing.Mapping[str, typing.Any], story: str,
-            mapping: typing.Optional[Mapping], located: typing.Optional[Located]) -> None:
+            mapping: typing.Optional[Mapping], located: typing.Optional[Located],
+            titles: typing.Optional[Titles] = None) -> None:
     """At the tidy gate: a test tidy moved is run on the red tree with the working tree's tests laid over it. Red
-    there (an assertion's red, not a timeout), its new version carries the proof: the ledger takes its digest and the
+    there (an assertion's red, not a timeout), its new version carries the proof: the ledger appends its digest and the
     journal a `red-reproved` line. Green there, or not compiling (tidy renamed production code the test calls), it is
     refused."""
     if runs.answered_tests(story):
@@ -203,7 +214,7 @@ def reproof(result: Verdict, runs: StageRuns, profile: typing.Mapping[str, typin
                 Detail("\n".join(m for st, _c, m in built.entries if st == "fail")[-600:])),))
             return
         probe = Verdict()
-        test_state(probe, runs.on(copy), profile, table, "red", {s: located[s] for s in moved})
+        test_state(probe, runs.on(copy), profile, table, "red", {s: located[s] for s in moved}, titles=titles)
     proved = []
     for selector in moved:
         seen = tuple(f for f in findings_of(probe, "tests-red") if selector in f.said.value)
@@ -214,8 +225,7 @@ def reproof(result: Verdict, runs: StageRuns, profile: typing.Mapping[str, typin
         if found.state is FindingState.PASS:
             proved.append(selector)
     if proved:
-        digests = runs.digests(story)
-        runs.write_ledger(story, set(proved), located, {s: d for s, d in digests.items() if s not in proved})
+        runs.prove(story, [(selector, ProofKind.REPROVED) for selector in proved], located)
         for selector in proved:
             runs.reproved(story, selector)
 
@@ -312,7 +322,7 @@ def adopt(result: Verdict, run: Run) -> None:
         located = dict(located, **runs.locate(rules))
         mapping = dict(mapping, **rules)
     test_state(result, runs, run.profile, mapping, "green", located, run.story_id, guard=True,
-               red_proof=(run.story, run.evidence))
+               red_proof=(run.story, run.evidence), titles=titles_of(run.story))
     result.take((runs.judge_verdict(run.story_id).adopt_finding(),))
     everything = str(run.profile.get("adopt.breakProof", "")).strip().lower() == "all"
     by_selector = {sel: key for key, sels in mapping.items() for sel in sels}
@@ -325,7 +335,7 @@ def adopt(result: Verdict, run: Run) -> None:
         with runs.scratch() as copied:
             for selector in wanted:
                 break_proof(result, runs, run.profile, run.story_id, selector, by_selector.get(selector, OUTSIDE),
-                            located, copied)
+                            located, copied, titles_of(run.story))
     else:
         result.take((NOTHING_WRITTEN,))
 
@@ -360,10 +370,21 @@ def _tests(run: Run) -> None:
     if run.kind == "task":
         task_suites(run.result, runs, run.profile, run.story_id, run.mapping)
         return
-    run.whole_runs = test_state(run.result, runs, run.profile, run.mapping, run.expected, run.located, run.story_id,
-                                guard=run.kind in ("journey", "adopt"), whole_for=whole_suites(run))
+    run.whole_runs, run.test_run = test_state(run.result, runs, run.profile, run.mapping, run.expected, run.located,
+                                              run.story_id, guard=run.kind in ("journey", "adopt"),
+                                              whole_for=whole_suites(run), titles=titles_of(run.story))
     if run.stage.suite:
         required_suites(run.result, runs, run.profile, run.story_id, run.mapping, run.whole_runs)
+
+
+@check("test-titles", stages=red, needs_process=True, kinds=frozenset((StoryKind.STORY, StoryKind.JOURNEY)),
+       rule="GATE-TEST-TITLES")
+def _test_titles(run: Run) -> None:
+    """After the red run: an end-user test is reported under its scenario's title. Only the run's report can say how
+    the runner names a test, so nothing is decided before it; a test the report did not show is the red check's
+    refusal (`not reported`), never this one's."""
+    run.result.take(TestChecks.titles(run.story, run.contract, mapped(run), getattr(run, "test_run", None),
+                                      run.evidence))
 
 
 @check("invariant-breaks", stages=("test",), needs_process=True, kinds=frozenset((StoryKind.STORY,)), rule="GATE-INVARIANT-BREAKS")
@@ -374,11 +395,14 @@ def _invariant_breaks(run: Run) -> None:
 
 @check("red-reproof", stages=("tidy",), needs_process=True, kinds=frozenset((StoryKind.STORY,)), rule="GATE-RED-REPROOF")
 def _red_reproof(run: Run) -> None:
-    reproof(run.result, run.runs_port, run.profile, run.story_id, run.mapping, run.located)
+    reproof(run.result, run.runs_port, run.profile, run.story_id, run.mapping, run.located, titles_of(run.story))
 
 
 @check("commands", stages=commanded, needs_process=True,
-       unrun=lambda run: [key for key in run.stage.commands if run.profile.get(key)], rule="GATE-COMMANDS")
+       unrun=lambda run: [key for key in run.stage.commands if run.profile.get(key)], rule=(
+    "GATE-COMMANDS",
+    "GATE-LINT",
+))
 def _commands(run: Run) -> None:
     """The gate must not *know* its checks, it looks them up: adding a capability is one line in the profile."""
     for key in run.stage.commands:

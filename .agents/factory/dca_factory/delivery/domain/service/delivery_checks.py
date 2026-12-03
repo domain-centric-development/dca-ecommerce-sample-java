@@ -50,9 +50,10 @@ class DeliveryChecks(DomainService):
 
     @staticmethod
     def story_pass(story: Story, evidence: StageEvidence, judge: typing.Optional[HandOver]) -> StoryPassChecked:
-        """Every stage of this pass wrote its file after the one before it, the judge passed it, and the story is the
-        one that was planned. A document written for an earlier pass, or over a judge who asked for changes,
-        delivers nothing. <judge> is the file the judge stage writes."""
+        """Every stage's file holds for this pass — a gate that read it let the story on with every file up to it as
+        it stands now —, the judge passed it, and the story is the one that was planned. A document written for an
+        earlier pass, or over a judge who asked for changes, delivers nothing. <judge> is the file the judge stage
+        writes."""
         facts = evidence.story_pass(story)
         if facts.gaps:
             gaps = ", ".join(f"{g.hand_over.value} ("
@@ -126,7 +127,7 @@ class DeliveryChecks(DomainService):
         if facts.unreadable is not None:
             return (DOCUMENTED.fail(Said(facts.unreadable.value)),)
         if facts.asks:
-            return (DOCUMENTED.fail(Said(f"{where}: the stage stopped with a needs-human section — read it and "
+            return (DOCUMENTED.fail(Said(f"{where}: the stage stopped with a question (`needs_human:`) — read it and "
                                          f"decide")),)
         found = []
         if facts.missing:
@@ -149,12 +150,17 @@ class DeliveryChecks(DomainService):
         facts = evidence.proposals(story.id)
         if facts is None:
             return ()
+        if facts.unread:
+            return (GLOSSARY.fail(Said(
+                f"`## Glossary proposals` holds lines that are no row of its table `| Term | Context | Definition |`: "
+                f"{'; '.join(u.value for u in facts.unread[:3])} — a proposal is read from its cells, never from "
+                f"the words of a line")),)
         if not facts.has_glossary:
             return (GLOSSARY.skip(Said(f"{facts.proposed.value} term(s) proposed in the plan, but the project keeps "
                                        f"no glossary")),)
         if facts.missing:
             return (GLOSSARY.fail(Said(
-                f"proposed but neither in a glossary nor named as open under `## Not documented`: "
+                f"proposed but neither in a glossary nor named as open in the document hand-over's `undocumented:`: "
                 f"{', '.join(m.value for m in facts.missing)} — a term the code uses and no glossary defines is "
                 f"private vocabulary (a term is found by the word before the parenthesis or the word inside it, case "
                 f"aside)")),)
@@ -162,27 +168,33 @@ class DeliveryChecks(DomainService):
 
     @staticmethod
     def reviews(story: Story, evidence: StageEvidence) -> Findings:
-        """One review file per perspective in the review skills' report format. A missing file is a note — the
-        judge then ran that pass itself and says so —, a file that is no report is refused: the judge would converge
-        from nothing while the report claims a perspective."""
+        """The review's one report, sifted before tidy and the judge (`GATE-REVIEW-ANCHORS`). A missing file, or a
+        report the sift refused twice, is a note — the judge then ran its passes itself and says so —; an unsifted file
+        that is no report is refused: the judge would converge from nothing while the report claims a review."""
         facts = evidence.reviews(story.id)
         if facts.malformed:
             return (REVIEWS.fail(Said(
-                f"reviews/{', reviews/'.join(m.value for m in facts.malformed)}.md carries no must-fix, should-fix or "
-                f"nit section and says of no finding that there is none — not a review report")),)
+                f"reviews/{', reviews/'.join(m.value for m in facts.malformed)}.md is no review report — neither the "
+                f"factory's form (`## Findings` with a block per finding, or `none`) nor sections that say of a "
+                f"finding or of none")),)
         found = []
         if facts.missing:
             found.append(REVIEWS.note(Said(
-                f"no review file for {', '.join(m.value for m in facts.missing)} (reviews/<perspective>.md) — the judge "
-                f"ran that pass itself, and `## Perspectives covered` says so")))
+                f"no review file (reviews/{', reviews/'.join(m.value for m in facts.missing)}.md) — the judge ran its "
+                f"passes itself, and `## Perspectives covered` says so")))
+        if facts.refused:
+            found.append(REVIEWS.note(Said(
+                f"no report in the review skill's format (reviews/{', reviews/'.join(m.value for m in facts.refused)}.md) "
+                f"— refused twice by the sift, none of its findings kept; the judge ran its passes itself, and "
+                f"`## Perspectives covered` says so")))
         if facts.read:
-            found.append(REVIEWS.ok(Said(f"{len(facts.read)} review file(s) for the judge to converge from: "
-                                         f"{', '.join(r.value for r in facts.read)}")))
+            found.append(REVIEWS.ok(Said(f"the review's report for the judge to converge from: "
+                                         f"{', '.join(f'reviews/{r.value}.md' for r in facts.read)}")))
         # experimental: said, not refused, until the judges keep to it (WP-176)
         if facts.unknown:
             found.append(JUDGE_PERSPECTIVE.note(Said(
                 f"a confirmed finding names a perspective the profile does not know: "
-                f"{', '.join(u.value for u in facts.unknown)} — a finding names one of the review perspectives, so "
+                f"{', '.join(u.value for u in facts.unknown)} — a finding names a built-in pass or a rule set, so "
                 f"the figures per perspective stay whole")))
         return tuple(found)
 

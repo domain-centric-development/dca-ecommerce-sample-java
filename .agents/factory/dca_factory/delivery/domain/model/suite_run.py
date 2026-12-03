@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import enum
+import re
 import typing
 
 from ....building_blocks import Value
 from .decision_record import RecordId
 from .story_state import Detail
 from .story_words import Count, Place, ScenarioKey, Selector
+from .test_identity import Match
 from .verdict import CheckName, Finding, Findings, Said
 
 
@@ -61,28 +63,19 @@ class RunState(enum.Enum):
     NO_FILE = "no file"
     #: its file lies where no declared test command runs
     UNCOVERED = "uncovered"
-    #: by exit code alone: the run answered like one of a test that cannot exist
-    NOT_DISCRIMINATED = "not discriminated"
-
-
-class Evidence(enum.Enum):
-    """What a verdict rests on: the run's reports, or its exit code alone."""
-
-    REPORT = "report"
-    EXIT_CODE = "exit code"
 
 
 class TestOutcome(Value):
-    """One mapped test as its run left it: the command that ran it, the state, how the report showed it, the
+    """One mapped test as its run left it: the command that ran it, the state, how its report identified it, the
     invocation (and, where it ran alone after a shared run missed it, that invocation), the exit code, the end of
-    the output, how many cases the report held, and whether a red came from a timeout."""
+    the output, how many cases the report held, whether its own failure in the report was a timeout, and how the
+    report named it (None where no report identified it)."""
 
     key: ScenarioKey
     selector: Selector
     place: typing.Optional[Place]
     command: typing.Optional[CommandKey]
     state: RunState
-    evidence: Evidence
     how: Detail
     invocation: Detail
     alone: typing.Optional[Detail]
@@ -90,6 +83,7 @@ class TestOutcome(Value):
     output: Detail
     cases: Count
     _timed_out: bool
+    match: typing.Optional[Match] = None
 
     @property
     def timed_out(self) -> bool:
@@ -97,11 +91,23 @@ class TestOutcome(Value):
         return self._timed_out
 
 
+#: Below this many cases nobody named, a filter that does not narrow costs too little to report.
+UNNAMED_FLOOR = 10
+
+
 class RunEnd(Value):
-    """The end of one invocation's outcomes — shared where it carried several tests."""
+    """The end of one invocation's outcomes — shared where it carried several tests —, with how many tests its
+    selection named and how many cases its report shows ran that the selection did not name (0 for a whole run)."""
 
     invocation: Detail
     _shared: bool
+    selected: Count
+    unnamed: Count
+
+    @property
+    def unnarrowed(self) -> bool:
+        """Whether the selection did not narrow the command: far more cases ran than it named."""
+        return self.unnamed.value > max(UNNAMED_FLOOR, 4 * self.selected.value)
 
     @property
     def shared(self) -> bool:
@@ -145,26 +151,75 @@ class RedLedger(Value):
         return self._built_before
 
 
+#: A rule of a DCA rule suite as a test case names it, in every stack: `dca_tac_025` (a Rust test), `DCA-ADV-001` (a
+#: .NET case's argument, a Java or Python test's name) — case aside, `-` or `_` between the parts.
+SUITE_RULE = re.compile(r"dca[-_]([a-z]+)[-_](\d{3})", re.IGNORECASE)
+SUITE_RULE_FORM = re.compile(r"DCA-[A-Z]+-\d{3}")
+
+
+class SuiteRule(Value):
+    """A rule of a rule suite a failing test case names, in its one form — `DCA-TAC-025`."""
+
+    value: str
+
+    def __post_init__(self) -> None:
+        if not SUITE_RULE_FORM.fullmatch(self.value):
+            raise ValueError(f"{self.value!r} is no rule of a rule suite — DCA-<SET>-<nnn>")
+
+    @staticmethod
+    def named_in(cases: typing.Iterable[Detail]) -> typing.Tuple[SuiteRule, ...]:
+        """The rules the failing cases name, each once, in the order they are named."""
+        found = (SuiteRule(f"DCA-{m.group(1).upper()}-{m.group(2)}")
+                 for case in cases for m in SUITE_RULE.finditer(case.value))
+        return tuple(dict.fromkeys(found))
+
+
+class FormatFix(Value):
+    """The profile's `formatFix:` run by the factory over a stage's work before its gate judges it: the command, its
+    exit code, the end of its output, and the files it changed — the factory's own change, journaled with the gate."""
+
+    command: Detail
+    code: Count
+    output: Detail
+    files: typing.Tuple[Place, ...] = ()
+
+    def finding(self, check: CheckName) -> Finding:
+        """A note — never a refusal: the format check (where the stage's gate runs it) decides what is left."""
+        if self.code.value != 0:
+            return check.note(Said(f"`{self.command.value}` exited {self.code.value} — the format check decides:\n"
+                                   f"{self.output.value}"))
+        touched = ", ".join(f.value for f in self.files)
+        return check.note(Said(f"`{self.command.value}` ran before the checks"
+                               + (f" and formatted {touched}" if touched else " and changed nothing")))
+
+
 class CommandRun(Value):
-    """One run of a profile command: the command, its exit code, the end of its output, and where it came from when
-    the gate did not start it."""
+    """One run of a profile command: the command, its exit code, the end of its output, where it came from when
+    the gate did not start it, and the suite rules its failing test cases named in the reports it wrote."""
 
     command: Detail
     code: Count
     output: Detail
     reused: Detail
+    rules: typing.Tuple[SuiteRule, ...] = ()
+
+    def failed(self) -> Said:
+        """A refusal's words: the command, the rules its failing cases named — in brackets, so the refusal counts by
+        the rule that refused —, and the end of its output."""
+        named = f" — rule(s) {' '.join(f'[{r.value}]' for r in self.rules)}" if self.rules else ""
+        return Said(f"`{self.command.value}` failed{named}:\n{self.output.value}")
 
     def finding(self, check: CheckName) -> Finding:
         """A command the stage's gate looks up and runs: it passes or it fails."""
         if self.code.value == 0:
             return check.ok(Said(f"`{self.command.value}` succeeded{self.reused.value}"))
-        return check.fail(Said(f"`{self.command.value}` failed:\n{self.output.value}"))
+        return check.fail(self.failed())
 
     def verdict(self, check: CheckName, requirement: Requirement) -> Finding:
         """A command a change's checks run: green passes; red fails — unless the policy ranks it optional."""
         if self.code.value == 0:
             return check.ok(Said(f"`{self.command.value}` succeeded"))
-        return requirement.red(check, Said(f"`{self.command.value}` failed:\n{self.output.value}"))
+        return requirement.red(check, self.failed())
 
 
 class Retried(Value):
@@ -176,8 +231,7 @@ class Retried(Value):
 
 class SuiteRun(Value):
     """A test command run whole: its key, the run, how many cases ran and failed by its reports (after a retry of
-    red tests outside the story), the ones green alone (flaky), the ones red again, and whether its exit code is
-    the only evidence the profile allows."""
+    red tests outside the story), the ones green alone (flaky), the ones red again."""
 
     key: Detail
     run: CommandRun
@@ -185,12 +239,13 @@ class SuiteRun(Value):
     failed: Count
     flaky: typing.Tuple[Retried, ...]
     still: typing.Tuple[Retried, ...]
-    _exit_code_only: bool
+    #: no delivered story has run a test of this command yet: a project before its first test of the level
+    _level_untested: bool = False
 
     @property
-    def exit_code_only(self) -> bool:
-        """Whether the exit code is the only evidence the profile allows."""
-        return self._exit_code_only
+    def level_untested(self) -> bool:
+        """Whether no delivered story has run a test of this command yet — an empty level, not a broken one."""
+        return self._level_untested
 
 
 class SuiteCommands(Value):

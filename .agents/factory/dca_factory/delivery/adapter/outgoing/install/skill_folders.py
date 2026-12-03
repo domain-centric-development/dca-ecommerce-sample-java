@@ -1,10 +1,11 @@
 """A tool's skill folder in the project: what the install placed there, linked or copied, beside what is the project's.
 
-The list an install keeps beside the skills it placed (`<folder>/.dca-factory-skills`): two header lines — the mode
-(`link` or `copy`) and where the source was (`cache` or `checkout`) — then one skill name per line. Committed with the
-project in both modes, so a clone and an update read the mode and the install's own entries from it instead of
-guessing from what the folder holds. An entry the list does not name is the project's, whatever its name. A list from
-before the header (names only) is read as a copy install.
+What the install placed in a folder is its `skills:` line in the install manifest (`files/install_manifest.py`): the
+mode (`link` or `copy`), where the source was (`cache` or `checkout`) and the skill names. Committed with the project in
+both modes, so a clone and an update read the mode and the install's own entries from it instead of guessing from what
+the folder holds. An entry the line does not name is the project's, whatever its name. The list an install from before
+the manifest kept in the folder (`<folder>/.dca-factory-skills`) is read until the next write moves it there; one from
+before its header (names only) is read as a copy install.
 """
 
 from __future__ import annotations
@@ -15,22 +16,29 @@ import glob
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import typing
 
-from .sources import PIPELINE_SKILLS, RENAMED_SKILLS, home, is_cache, later, method_skill_dirs, slashed
+from ....application.shared.pipeline_install import Placement, SkillMode
+from ..files.install_manifest import folder_key, read_manifest, write_manifest
+from .....sharedkernel.adapter.outgoing.platform.files import (LITTER, FolderNotReplaced, discard_staged, link,
+                                                               links_in, read_utf8, read_utf8_kept, stage_folder,
+                                                               swap_folder, write_utf8)
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
+from .....sharedkernel.adapter.outgoing.platform.processes import home_folder, run
+from .sources import PIPELINE_SKILLS, RENAMED_SKILLS, is_cache, later, method_skill_dirs
 
 MANIFEST_NAME = ".dca-factory-skills"
 
 
 class InstallFailed(Exception):
-    """An install step that had to work and did not: the project is unchanged from here on, exit 1."""
+    """An install step that had to work and did not: nothing changes from here on, exit 1. <changed> names what the
+    step itself had already changed before it stopped (empty: the step changed nothing)."""
 
-    def __init__(self, what: str) -> None:
+    def __init__(self, what: str, changed: typing.Sequence[str] = ()) -> None:
         super().__init__(what)
-        self.what = what
+        self.what, self.changed = what, list(changed)
 
 
 def say(text: str) -> None:
@@ -60,28 +68,30 @@ def remove(path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def link(source: str, path: str) -> bool:
+def replace_folders(pairs: typing.Sequence[typing.Tuple[str, str]], what: str) -> None:
+    """Each (source, target): the folder <target> replaced by a copy of <source>, without litter, links kept as links.
+    Every copy is staged beside its target first and only then swapped in by renames, so a copy that fails leaves
+    every target as it was; a swap that fails puts its old folder back and names those already replaced. Raises
+    InstallFailed with the platform's reason."""
+    staged: typing.List[typing.Tuple[str, str]] = []
     try:
-        os.symlink(source, path, target_is_directory=os.path.isdir(source))
-        return True
-    except OSError:
-        return False
-
-
-def copy_tree(source: str, target: str) -> bool:
-    """A skill's folder, without the bytecode a run left in it (`cp -R`, links kept as links)."""
-    try:
-        # bytecode left out while copying, not only after: a process importing the source beside the copy may write
-        # or replace a .pyc under it at that moment, and the copy would fail on a file that changed under it
-        shutil.copytree(source, target, symlinks=True, copy_function=shutil.copy,
-                        ignore=shutil.ignore_patterns("__pycache__"))
-    except (OSError, shutil.Error):
-        return False
-    for top, dirs, _files in os.walk(target):
-        for name in [d for d in dirs if d == "__pycache__"]:
-            shutil.rmtree(os.path.join(top, name), ignore_errors=True)
-            dirs.remove(name)
-    return True
+        for source, target in pairs:
+            staged.append((stage_folder(source, target), target))
+    except FolderNotReplaced as failed:
+        for copy, _target in staged:
+            discard_staged(copy)
+        raise InstallFailed(f"{what} — {failed}")
+    replaced: typing.List[str] = []
+    for index, (copy, target) in enumerate(staged):
+        try:
+            left = swap_folder(copy, target)
+        except FolderNotReplaced as failed:
+            for rest, _target in staged[index + 1:]:
+                discard_staged(rest)
+            raise InstallFailed(f"{what} — {failed}", replaced)
+        replaced.append(target)
+        if left is not None:
+            warn(f"factory: the old copy of {target} could not be removed entirely — {left} is left over, delete it")
 
 
 def same_tree(first: str, second: str, left_out: typing.Sequence[str] = ()) -> bool:
@@ -110,16 +120,7 @@ def same_tree(first: str, second: str, left_out: typing.Sequence[str] = ()) -> b
 def can_symlink() -> bool:
     """Whether a link made here is a link. On Windows it needs developer mode or an administrator; without them the
     install copies openly and says so. Probed, not inferred from the platform."""
-    probe = tempfile.mkdtemp()
-    try:
-        open(os.path.join(probe, "a"), "w").close()
-        try:
-            os.symlink(os.path.join(probe, "a"), os.path.join(probe, "b"))
-        except OSError:
-            return False
-        return os.path.islink(os.path.join(probe, "b"))
-    finally:
-        shutil.rmtree(probe, ignore_errors=True)
+    return links_in(tempfile.gettempdir())
 
 
 def entries(folder: str) -> typing.List[str]:
@@ -131,73 +132,83 @@ def entries(folder: str) -> typing.List[str]:
         return []
 
 
-# --- the list beside the skills -------------------------------------------------------------------------------------
+# --- what the install placed in a folder: the install manifest's `skills:` line for it ---------------------------------
 
 
-def manifest_lines(target: str) -> typing.List[str]:
+def legacy_lines(target: str) -> typing.List[str]:
+    """The list an install from before the manifest kept in the folder itself — read only where the manifest has no
+    line for the folder yet; the next write moves it into the manifest."""
     try:
-        with open(os.path.join(target, MANIFEST_NAME), encoding="utf-8") as handle:
-            return handle.read().splitlines()
+        return read_utf8(os.path.join(target, MANIFEST_NAME)).splitlines()
     except OSError:
         return []
 
 
+def placement_of(target: str) -> typing.Optional[Placement]:
+    placed = read_manifest().placement(folder_key(target))
+    if placed is not None:
+        return placed
+    lines = legacy_lines(target)
+    if not lines and not os.path.isfile(os.path.join(target, MANIFEST_NAME)):
+        return None
+    fields = {k: v.strip() for k, _, v in (line.partition(":") for line in lines if ":" in line)}
+    mode = fields.get("mode") or "copy"                # names only: the list before the header, a copy install
+    return Placement(folder_key(target), SkillMode(mode if mode in ("link", "copy") else "copy"),
+                     fields.get("source", "checkout"), tuple(line for line in lines if line and ":" not in line))
+
+
 def manifest_field(target: str, field: str) -> str:
-    for line in manifest_lines(target):
-        found = re.match(rf"^{field}:\s*(.*)$", line)
-        if found:
-            return found.group(1)
-    return ""
+    placed = placement_of(target)
+    if placed is None:
+        return ""
+    return {"mode": placed.mode.value, "source": placed.source}.get(field, "")
 
 
 def manifest_names(target: str) -> typing.List[str]:
-    return [line for line in manifest_lines(target) if ":" not in line and line]
+    placed = placement_of(target)
+    return list(placed.names) if placed else []
 
 
 def manifest_has(target: str, name: str) -> bool:
     return name in manifest_names(target)
 
 
-def write_manifest(target: str, mode: str, kind: str, names: typing.Sequence[str]) -> None:
-    """The list written whole: `<list>.new`, then put in place."""
-    path = os.path.join(target, MANIFEST_NAME)
-    with open(path + ".new", "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(f"mode: {mode}\nsource: {kind}\n" + "".join(f"{name}\n" for name in names))
-    os.replace(path + ".new", path)
+def record(placement: Placement, target: str) -> None:
+    """<placement> into the install manifest; the folder's own list from before it goes."""
+    write_manifest(read_manifest().placed(placement))
+    legacy = os.path.join(target, MANIFEST_NAME)
+    if os.path.isfile(legacy):
+        os.unlink(legacy)
+
+
+def write_placement(target: str, mode: str, kind: str, names: typing.Sequence[str]) -> None:
+    record(Placement(folder_key(target), SkillMode(mode), kind, tuple(names)), target)
 
 
 def manifest_add(target: str, name: str) -> None:
-    """<name> into the list, once."""
-    path = os.path.join(target, MANIFEST_NAME)
-    if name in manifest_lines(target):
-        return
-    exists = os.path.isfile(path)
-    with open(path, "a", encoding="utf-8", newline="\n") as handle:
-        if not exists:
-            handle.write("mode: link\nsource: checkout\n")
-        handle.write(f"{name}\n")
+    """<name> into the folder's placement, once."""
+    placed = placement_of(target) or Placement(folder_key(target), SkillMode.LINK, "checkout")
+    if name not in placed.names:
+        record(Placement(placed.folder, placed.mode, placed.source, placed.names + (name,)), target)
 
 
 def manifest_drop(target: str, name: str) -> None:
-    path = os.path.join(target, MANIFEST_NAME)
-    if os.path.isfile(path):
-        kept = [line for line in manifest_lines(target) if line != name]
-        with open(path + ".new", "w", encoding="utf-8", newline="\n") as handle:
-            handle.write("".join(f"{line}\n" for line in kept))
-        os.replace(path + ".new", path)
+    placed = placement_of(target)
+    if placed is not None and name in placed.names:
+        record(Placement(placed.folder, placed.mode, placed.source,
+                         tuple(n for n in placed.names if n != name)), target)
 
 
 def skills_mode(target: str) -> str:
     """How the project holds the skills for one tool: `link` (into a checkout or cache — live), `copy` (its own
-    folders — pinned, committed with the project), or "" for a tool it does not use. The list says it; without one
-    the pipeline's own names decide by majority — never one entry, which a project may own itself."""
-    if os.path.islink(target):
-        return "link"
+    folders — pinned, committed with the project), or "" for a tool it does not use. The install manifest says it;
+    only an install from before any list is read from the folder: the pipeline's own names decide by majority — never
+    one entry, which a project may own itself."""
     mode = manifest_field(target, "mode")
     if mode:
         return mode
-    if os.path.isfile(os.path.join(target, MANIFEST_NAME)):
-        return "copy"                                  # names only: the list before the header
+    if os.path.islink(target):
+        return "link"
     links = dirs = 0
     for name in PIPELINE_SKILLS:
         # a link whose target is gone is still a link: the update is what repairs it
@@ -208,8 +219,7 @@ def skills_mode(target: str) -> str:
     if links == 0 and dirs == 0:
         # Links are machine-local and kept out of git, so a fresh clone has none — the ignore rule is what says the
         # project used them, and `update` is how a clone gets them back.
-        ignored = subprocess.run(["git", "check-ignore", "-q", f"{target}/factory-run"], stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL).returncode == 0
+        ignored = run(["git", "check-ignore", "-q", f"{target}/factory-run"], stdout="null", stderr="null").code == 0
         return "link" if ignored else ""
     return "link" if links >= dirs else "copy"
 
@@ -220,9 +230,9 @@ def skills_mode(target: str) -> str:
 def ours(target: str, sources: typing.Sequence[str]) -> bool:
     """Whether a link's target points into one of the folders the install takes from — the only links it may replace
     or prune. Another version of the same plugin, in a plugin cache or a checkout elsewhere, is the install's too."""
-    target = slashed(target)
+    target = posix(target)
     for folder in sources:
-        if target.startswith(slashed(folder) + "/"):
+        if target.startswith(posix(folder) + "/"):
             return True
         plugin = os.path.basename(os.path.dirname(folder))
         if is_cache(folder):
@@ -288,7 +298,7 @@ class SkillFolder:
         # The same set a link install gives this tool: for a tool without a plugin mechanism the craft of the method
         # plugins beside the pipeline, not only the carriers the profile already names.
         copy_dirs = [self.source] + ([] if self.plugins else self.method_dirs)
-        if os.path.isfile(os.path.join(target, MANIFEST_NAME)):
+        if placement_of(target) is not None:
             previous = manifest_names(target)                  # links too, when the project switches to copies
         else:
             # A copy from before the list: a folder is taken as the pipeline's only when it is byte for byte the
@@ -298,6 +308,7 @@ class SkillFolder:
                         and not os.path.islink(os.path.join(target, os.path.basename(skill)))
                         and same_tree(skill, os.path.join(target, os.path.basename(skill)))]
         names: typing.List[str] = []
+        replacements: typing.List[typing.Tuple[str, str]] = []
         copied = kept = removed = 0
         for skill in [skill for folder in copy_dirs for skill in entries(folder)]:
             if not os.path.isdir(skill):
@@ -310,8 +321,7 @@ class SkillFolder:
                      f"('factory.sh update --adopt {name}' takes it over)")
                 kept += 1
                 continue
-            remove(os.path.join(target, name))
-            must(f"copy {name} into {target}", copy_tree(skill, os.path.join(target, name)))
+            replacements.append((skill, os.path.join(target, name)))
             names.append(name)
             copied += 1
         # Claude's folder gets the method plugins' skills only as carriers — but a project may hold copies of them
@@ -327,15 +337,15 @@ class SkillFolder:
                     if name in names or not present(os.path.join(target, name)):
                         continue
                     if name in previous or self.adopts(name) \
-                            or same_tree(skill, os.path.join(target, name), ("__pycache__",)):
-                        remove(os.path.join(target, name))
-                        must(f"copy {name} into {target}", copy_tree(skill, os.path.join(target, name)))
+                            or same_tree(skill, os.path.join(target, name), tuple(LITTER)):
+                        replacements.append((skill, os.path.join(target, name)))
                         names.append(name)
                         copied += 1
                     else:
                         warn(f"factory: kept the project's own {target}/{name} — the method plugin beside the pipeline "
                              f"has another version; 'factory.sh update --adopt {name}' takes it over and keeps it current")
                         kept += 1
+        replace_folders(replacements, f"copy the skills into {target}")
         for name in previous:
             if name in names:                                  # copied again just now
                 continue
@@ -347,7 +357,7 @@ class SkillFolder:
             remove(os.path.join(target, name))
             removed += 1
             warn(f"factory: removed {target}/{name} — the pipeline no longer has it")
-        write_manifest(target, "copy", self.kind, names)
+        write_placement(target, "copy", self.kind, names)
         say(f"factory: skills → {target} ({copied} copied{reason}; {kept} of the project's own kept, {removed} removed)")
 
     def link(self) -> None:
@@ -392,7 +402,7 @@ class SkillFolder:
                     link(skill, os.path.join(target, name))
                     names.append(name)
                     linked += 1
-            write_manifest(target, "link", self.kind, names)
+            write_placement(target, "link", self.kind, names)
             if kept > 0:
                 warn(f"factory: left {kept} entry/entries in {target} that are the project's own")
             if pruned > 0:
@@ -406,6 +416,7 @@ class SkillFolder:
             # the pipeline's skills. Per skill freezes the set: a skill added to the pipeline later needs another
             # install (or update), and the report says so.
             must(f"create {target}", makedirs(target))
+            prune_dangling(target, sources)
             names = []
             for skill in entries(self.source):
                 if not os.path.isdir(skill):
@@ -415,11 +426,12 @@ class SkillFolder:
                     os.unlink(entry)
                 link(skill, entry)
                 names.append(os.path.basename(skill))
-            write_manifest(target, "link", self.kind, names)
+            write_placement(target, "link", self.kind, names)
             say(f"factory: skills → {target} ({len(names)} linked one by one, beside the carriers the profile names)")
             warn("factory:   'factory.sh update' after a skill is added to the pipeline")
         else:
             makedirs(target)
+            prune_dangling(target, sources)
             names = []
             own_kept = 0
             for skill in entries(self.source):
@@ -434,7 +446,7 @@ class SkillFolder:
                 remove(os.path.join(target, name))
                 link(skill, os.path.join(target, name))
                 names.append(name)
-            write_manifest(target, "link", self.kind, names)
+            write_placement(target, "link", self.kind, names)
             warn(f"factory: skills → {target} (per skill: the directory holds skills of its own"
                  f"{f'; {own_kept} kept' if own_kept > 0 else ''})")
             warn("factory:   'factory.sh update' after a skill is added to the source")
@@ -463,13 +475,28 @@ class SkillFolder:
                     warn(f"factory: the profile names carrier '{name}', which no plugin beside the pipeline provides — "
                          f"add it to {target}")
                 continue
-            remove(entry)
             if copies:
-                copy_tree(found, entry)
+                replace_folders([(found, entry)], f"copy carrier {name} into {target}")
             else:
+                remove(entry)
                 link(found, entry)
             manifest_add(target, name)
             say(f"factory: carrier {name} → {target}")
+
+
+def prune_dangling(target: str, sources: typing.Sequence[str]) -> None:
+    """A link of the install's whose skill is gone from the pipeline — removed there, or renamed — goes with it: the
+    list no longer names it, and a link that points nowhere is nobody's skill. A renamed skill's old name is left to
+    the rename's own pruning, which names the new one."""
+    renamed = {old for old, _new, _plugin in RENAMED_SKILLS}
+    pruned = 0
+    for entry in entries(target):
+        if os.path.islink(entry) and not os.path.exists(entry) and os.path.basename(entry) not in renamed \
+                and ours_entry(target, os.path.basename(entry), sources):
+            remove(entry)
+            pruned += 1
+    if pruned > 0:
+        warn(f"factory: pruned {pruned} link(s) in {target} whose skill is gone from the pipeline")
 
 
 def makedirs(path: str) -> bool:
@@ -495,9 +522,11 @@ def write_skill_ignores(target: str, mode: str) -> None:
             want = [f"{target}/{name}" for name in names] or [f"{target}/"]
     out: typing.List[str] = []
     folder_line = changed = False
+    newline = "\n"
     if os.path.isfile(".gitignore"):
-        with open(".gitignore", encoding="utf-8", errors="surrogateescape", newline="") as handle:
-            lines = handle.read().split("\n")
+        kept = read_utf8_kept(".gitignore", errors="surrogateescape")
+        newline = kept.newline
+        lines = kept.text.split("\n")
         if lines and lines[-1] == "":
             lines.pop()
         for line in lines:
@@ -512,7 +541,8 @@ def write_skill_ignores(target: str, mode: str) -> None:
                 if line in want and line in out:
                     changed = True
                     continue
-                if line not in want and (os.path.islink(target) or line[len(target) + 1:] in names):
+                if line not in want and (os.path.islink(target) or line[len(target) + 1:] in names
+                                         or gone_skill_line(target, line)):
                     changed = True
                     continue
             out.append(line)
@@ -522,8 +552,7 @@ def write_skill_ignores(target: str, mode: str) -> None:
             changed = True
     if not changed:
         return
-    with open(".gitignore.new", "w", encoding="utf-8", errors="surrogateescape", newline="") as handle:
-        handle.write("".join(f"{line}\n" for line in out))
+    write_utf8(".gitignore.new", "".join(f"{line}\n" for line in out), newline=newline, errors="surrogateescape")
     os.replace(".gitignore.new", ".gitignore")
     if mode == "link":
         say("factory: .gitignore keeps the skill links out of git, one line per link"
@@ -531,6 +560,14 @@ def write_skill_ignores(target: str, mode: str) -> None:
     else:
         say(f"factory: .gitignore no longer ignores the skills under {target} — they are copies, committed with the "
             "project")
+
+
+def gone_skill_line(target: str, line: str) -> bool:
+    """An ignore line for one entry of the skill folder that is no longer there — the link of a skill the pipeline
+    dropped. A pattern or a deeper path is the project's own and stays."""
+    name = line[len(target) + 1:].rstrip("/")
+    return bool(name) and "/" not in name and not any(c in name for c in "*?[!") \
+        and not os.path.lexists(os.path.join(target, name))
 
 
 # --- renamed skills ----------------------------------------------------------------------------------------------------
@@ -555,7 +592,7 @@ def prune_renamed_copies(source: str, tool_dirs: typing.Sequence[str]) -> None:
             if not os.path.isdir(copy) or os.path.islink(copy):
                 continue
             reference, best = "", ""
-            candidates = sorted(glob.glob(os.path.join(home(), ".claude", "plugins", "cache", "*", plugin, "*",
+            candidates = sorted(glob.glob(os.path.join(home_folder(), ".claude", "plugins", "cache", "*", plugin, "*",
                                                        "skills", old)))
             candidates.append(os.path.join(source, "..", "..", plugin, "skills", old))
             for candidate in candidates:

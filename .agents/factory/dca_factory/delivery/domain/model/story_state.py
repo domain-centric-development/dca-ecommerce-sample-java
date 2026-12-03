@@ -8,6 +8,7 @@ import typing
 from ....building_blocks import Value
 from .story_words import Detail as Detail, StatusWord as StatusWord
 from .decision_record import RecordId
+from .hand_over import HandOverBlock
 from .stage import StageName
 from .story import StoryId
 from .verdict import CheckName, Finding, Said
@@ -19,6 +20,8 @@ RUNNABLE = ("ready", "in-progress", "resumable")
 MAX_ROUNDS = 3
 
 ENVIRONMENT = "gate:fail environment"
+#: A refusal on the main line's spec, broken before the story: no stage of the story can mend it.
+MAIN_SPEC = "gate:fail main-spec"
 FAILED, CLOSING = "gate:fail ", "gate:fail story "
 
 
@@ -99,8 +102,10 @@ class Mark(enum.Enum):
     - PUBLISHED        this factory published the story as its branch;
     - CHANGED_SINCE_PLAN  the story is not what its plan was made of;
     - PLAN_REFUSED     the plan gate refused the story;
-    - REPAIRED         the story or its epic changed since that refusal;
+    - REPAIRED         the story, its epic or its review changed since that refusal;
+    - REREAD_ASKED     the refusal was a stale review alone, and the runner asked the readers to read it again;
     - INTEGRATE_REFUSED  the integrate gate refused the story, and no build wrote since;
+    - CHECKOUT_CHANGED the story or the main checkout changed since the main checkout refused the story's commit;
     - WORKTREE         the story has its worktree;
     - ADOPT_PASSED     the adopt gate passed after the judge's file was written;
     - DOCUMENT_PASSED  the document gate passed after its file was written."""
@@ -110,7 +115,9 @@ class Mark(enum.Enum):
     CHANGED_SINCE_PLAN = "changed-since-plan"
     PLAN_REFUSED = "plan-refused"
     REPAIRED = "repaired"
+    REREAD_ASKED = "reread-asked"
     INTEGRATE_REFUSED = "integrate-refused"
+    CHECKOUT_CHANGED = "checkout-changed"
     WORKTREE = "worktree"
     ADOPT_PASSED = "adopt-passed"
     DOCUMENT_PASSED = "document-passed"
@@ -124,19 +131,16 @@ class StoryMarks(Value):
     claimant: typing.Optional[Claimant]
 
 
-class HandOverText(Value):
-    """A stage's file of the story's current pass, as written."""
-
-    value: str
-
-
 class HandOverFacts(Value):
-    """A current stage file: its text, its `verdict:`, and the records its `## needs-human` names (None without
-    one)."""
+    """A current stage file, as its block says it: its `verdict:` as the run reads it, and the block itself — the records
+    it asks (None where it asks nobody), the answers it applied."""
 
-    text: HandOverText
     verdict: Judged
-    asks: typing.Optional[typing.Tuple[RecordId, ...]]
+    block: HandOverBlock
+
+    @property
+    def asks(self) -> typing.Optional[typing.Tuple[RecordId, ...]]:
+        return self.block.asks
 
 
 class GateReport(Value):
@@ -153,6 +157,12 @@ class GateReport(Value):
         return Detail(next((line[len(ENVIRONMENT + " — "):] for line in lines
                             if line.startswith(ENVIRONMENT + " — ")), ""))
 
+    def main_spec(self) -> typing.Optional[Detail]:
+        """A refusal on the main line's spec, broken before the story — no round mends it: its reason; None
+        otherwise."""
+        line = next((line for line in self.value.splitlines() if line.startswith(MAIN_SPEC + " — ")), None)
+        return Detail(line[len(MAIN_SPEC + " — "):]) if line is not None else None
+
     def integration(self) -> typing.FrozenSet[Refusal]:
         """What the checks that failed on the main line say — not the report's closing `gate:fail story` line: only
         that the main line moved on, or that a test of the main line lost its side, or that the checkout could not
@@ -162,6 +172,12 @@ class GateReport(Value):
             return frozenset((Refusal.MOVED,))
         return frozenset(refusal for refusal in (Refusal.MAIN_TESTS, Refusal.CHECKOUT)
                          if any(line.startswith(FAILED + refusal.value) for line in fails))
+
+    def refusals(self) -> typing.Tuple[Detail, ...]:
+        """The report's lines of the checks that failed, as the gate wrote them, in its order — the reason a run that
+        stops on this refusal names; not its closing `gate:fail story` line."""
+        return tuple(Detail(line) for line in self.value.splitlines()
+                     if line.startswith(FAILED) and not line.startswith(CLOSING))
 
     def refused_checks(self) -> typing.Tuple[CheckName, ...]:
         """The checks a gate's report says failed, each once, in its order — not its closing `gate:fail story` line."""

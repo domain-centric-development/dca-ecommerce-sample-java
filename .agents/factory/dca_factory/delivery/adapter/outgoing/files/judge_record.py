@@ -12,6 +12,7 @@ import hashlib
 import os
 import typing
 
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, place
 from .decision_record_files import decisions_store, read_decisions
@@ -19,10 +20,13 @@ from .round_questions import cited_places
 from .round_files import ROUNDS_RECORD
 from .story_layout import find_story
 from .diff_lines import added_texts, place_of
-from .findings_files import append_findings, confirmed_classes, confirmed_defects, findings_path, findings_rows
+from .findings_files import append_findings, confirmed_defects, findings_path, findings_rows, FindingsRow
 from .journal_files import journal_events
 from .judge_rows_files import judge_rows
-from .run_marks import judged_of, verdict_in
+from .run_marks import judged_of
+from .hand_over_files import story_hand_over
+from ..pipeline.stage_rows import stage_of
+from ....domain.model.stage import Role
 from .signals import DOMAIN_CODE, SignalItem, journal_signal, latest_signal
 from ....domain.model.judge_rows import Closure, NextSeen, outcome_of, weighed
 
@@ -71,15 +75,16 @@ def record_verdict(runs: str, story_id: str, answered_places: typing.AbstractSet
     texts = added_texts(read_text(diff_path)) if os.path.isfile(diff_path) else {}
     rows = judge_rows(runs, story_id)
     cells = confirmed_defects(text)
-    written = judged_of(verdict_in(text))
+    judged = story_hand_over(runs, story_id, stage_of(Role.JUDGES))
+    written = judged_of(judged.verdict.value if judged is not None else "")
     items: typing.List[SignalItem] = []
-    for row, (perspective, where, severity, defect, _fix, _plain), (target, kind, qualifier) in zip(
-            rows, cells, confirmed_classes(text)):
-        code = DOMAIN_CODE.match(defect or "")
-        items.append(("finding", perspective.lower(), dict(
-            severity=severity.lower(), file=where, code=code.group(1).lower() if code else "",
+    for row, cell in zip(rows, cells):
+        code = DOMAIN_CODE.match(cell.defect or "")
+        items.append(("finding", cell.perspective.lower(), dict(
+            severity=cell.severity.lower(), file=cell.where, code=code.group(1).lower() if code else "",
             origin=row.origin.value, since=row.since.value, blocks="yes" if row.blocks() else "no",
-            line=line_hash(where, texts), defect=plain(defect), target=target, type=kind, qualifier=qualifier)))
+            line=line_hash(cell.where, texts), defect=plain(cell.defect), target=cell.target, type=cell.kind,
+            qualifier=cell.qualifier)))
     now = {place_key(row.where.value) for row in rows}
     for perspective, fields in previous[1] if previous else []:
         if fields.get("blocks") != "yes":
@@ -103,7 +108,8 @@ def judge_round_line(runs: str, story_id: str) -> str:
     blocking = [(row, cells) for row, cells in zip(judge_rows(runs, story_id),
                                                    confirmed_defects(read_text(os.path.join(runs, story_id, "judge.md"))))
                 if row.blocks()]
-    shown = "; ".join(f"{cells[0]} {cells[1].strip('`')} ({cells[2]}) — {plain(cells[3])[:60]}" for _row, cells in blocking)
+    shown = "; ".join(f"{cell.perspective} {cell.where.strip('`')} ({cell.severity}) — {plain(cell.defect)[:60]}"
+                      for _row, cell in blocking)
     return f"judge · blocking: {shown or 'none named'}"
 
 
@@ -115,9 +121,9 @@ def answered_places(story_id: str) -> typing.FrozenSet[str]:
     except Exception:  # noqa: BLE001 — a story or a record the gate cannot read cites nothing here
         return frozenset()
     found = set()
-    for _path, _front, body, state, _answer in records:
-        if state in ("answered", "applied"):
-            for cited in cited_places(body):
+    for record in records:
+        if record.state in ("answered", "applied"):
+            for cited in cited_places(record.body):
                 found.add(cited)
     return frozenset(found)
 
@@ -131,8 +137,7 @@ def record_judge_round(runs: str, story_id: str) -> None:
     rounds = sum(1 for line in lines if line.startswith("- round "))
     lines.append(f"- round {rounds + 1} · {judge_round_line(runs, story_id)}")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("\n".join(lines) + "\n")
+    write_utf8(path, "\n".join(lines) + "\n")
 
 
 def record_outcomes(story_path: str, story_id: str, front: typing.Mapping[str, typing.Any], runs: str) -> int:
@@ -144,10 +149,10 @@ def record_outcomes(story_path: str, story_id: str, front: typing.Mapping[str, t
     for event in journal_events(runs, story_id):
         if event["kind"] == "outcome":
             last[place_key(event["fields"].get("file", ""))] = (event["name"], event["fields"])
-    have = {place_key(row[2]) for row in findings_rows(findings_path(story_path))}
-    added = [(perspective, fields.get("file", ""), fields.get("severity", ""), fields.get("defect", ""), "", "",
-              fields.get("origin", ""), fields.get("outcome", ""), fields.get("target", ""), fields.get("type", ""),
-              fields.get("qualifier", ""))
+    have = {place_key(row.where) for row in findings_rows(findings_path(story_path))}
+    added = [FindingsRow("", perspective, fields.get("file", ""), fields.get("severity", ""), fields.get("defect", ""),
+                         "", "", "", fields.get("origin", ""), fields.get("outcome", ""), fields.get("target", ""),
+                         fields.get("type", ""), fields.get("qualifier", ""))
              for key, (perspective, fields) in sorted(last.items())
              if key not in have and fields.get("outcome") != "repeated"]
     append_findings(story_path, story_id, front, added)

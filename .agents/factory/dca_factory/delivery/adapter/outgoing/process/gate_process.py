@@ -10,7 +10,6 @@ import hashlib
 import io
 import os
 import shutil
-import subprocess
 import sys
 import typing
 
@@ -20,6 +19,8 @@ from ..git.checkout import Checkouts
 from ....domain.model.tree_observation import Hashing
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, place
 from ..tools.tool_processes import err, flush, utc
+from .....sharedkernel.adapter.outgoing.platform.files import open_raw, open_utf8, read_raw
+from .....sharedkernel.adapter.outgoing.platform.processes import DEVNULL, PIPE, STDOUT, child_environment, start
 
 
 
@@ -29,8 +30,7 @@ def hashing() -> bool:
 
 def file_sha(path: str) -> str:
     try:
-        with open(path, "rb") as handle:
-            return hashlib.sha256(handle.read()).hexdigest()
+        return hashlib.sha256(read_raw(path)).hexdigest()
     except OSError:
         return ""
 
@@ -75,7 +75,7 @@ class GateProcess:
         if host.runs_the_gate(host.gate_path):
             return host.gate_here(argv, quiet=quiet)
         return host.run([sys.executable, host.gate_path, *argv], quiet=quiet,
-                        stdout=subprocess.DEVNULL if quiet else None)[0]
+                        stdout=DEVNULL if quiet else None)[0]
 
     def owned(self, edge: str, window: str, story: str, code: typing.Optional[int] = None) -> int:
         """What is the person's is unchanged across a stage window — recorded at its start, compared at its end."""
@@ -83,10 +83,11 @@ class GateProcess:
             return 0
         return self.call(["--owned", edge, window, *([str(code)] if code is not None else []), "--story", story])
 
-    def fresh_window(self, story: str) -> None:
-        """`--from <stage>`: a person names where the story starts, so a window a killed run left open is closed —
-        its digest of the story is gone, and a story the person changed since reads as changed after its plan,
-        never as changed under a stage."""
+    def fresh_window(self, story: str, by: str = "--from") -> None:
+        """A run takes the story's checkout — `--from <stage>`, or a resume: the claim is one worker's, so a window the
+        journal still shows open is a run that ended without closing it, and it is closed — its digest of the story is
+        gone, and a story the person changed since reads as changed after its plan, never as changed under a stage. A
+        digest belongs to its run, never to the next (WP-243 #25)."""
         self._host.profile()
         folder = evidence_dir(place("runs"), story)
         left = [name for name in (OWNED_DIGEST, WINDOW_DIGEST) if os.path.isfile(os.path.join(folder, name))]
@@ -94,35 +95,23 @@ class GateProcess:
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(folder, name))
         if OWNED_DIGEST in left:
-            self._host.journal_line(story, f"{utc()}\twindow-closed\t-\tby=--from")
-            print(f"factory: --from closes the stage window an earlier run of {story} left open.")
+            self._host.journal_line(story, f"{utc()}\twindow-closed\t-\tby={by}")
+            print(f"factory: {by} closes the stage window an earlier run of {story} left open.")
 
     def record(self, flag: str, story: str, *more: str) -> None:
         """`--record-base` / `--record-changes <stage>`: what the story's diff is taken against, and what it changed."""
         if self.installed():
             self.call([flag, *more, "--story", story], quiet=True)
 
-    def gate(self, stage: str, story: str, gate_path: str) -> int:
-        """The gate of <stage> run over <story>, its report shown and kept for the observer; a refusal is kept where
-        the next stage reads it."""
+    def gate(self, stage: str, story: str, gate_path: str, before: bool = False) -> int:
+        """The gate of <stage> run over <story> — <before> the stage, over its inputs alone (`--before`) —, its report
+        shown and kept for the observer; a refusal is kept where the next stage reads it."""
         host = self._host
         report = f"{host.runs}/{story}/.gate-{stage}.txt"
         journal = host.evidence(story)
         flush()
-        argv = ["--story", story, "--stage", stage, "--record-suites"]
-        if host.runs_the_gate(gate_path):
-            code = self._gate_here(argv, report)
-        else:
-            env = dict(os.environ, FACTORY_SUITES_KEY=host.suites_key)
-            process = subprocess.Popen([sys.executable, gate_path, *argv],
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
-            assert process.stdout is not None
-            with open(report, "wb") as kept:
-                for chunk in iter(process.stdout.readline, b""):
-                    kept.write(chunk)
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.flush()
-            code = process.wait()
+        argv = ["--story", story, "--stage", stage, "--record-suites"] + (["--before"] if before else [])
+        code = self._kept(argv, report, gate_path)
         # Every gate run is kept for the observer, with its verdict; only a refusal is kept where the next stage
         # reads it. 3 is not a refusal: every check passed and a human is asked (acceptance).
         shutil.copy(report, f"{journal}/gate-{stage}.{utc('%H%M%S')}.txt")
@@ -130,13 +119,41 @@ class GateProcess:
             os.remove(report)
         return code
 
+    def reviews(self, story: str) -> int:
+        """The sift of the review reports (`--reviews`, `GATE-REVIEW-ANCHORS`), its report shown and kept for the
+        observer, and a refusal kept where the refused reviewer reads it."""
+        host = self._host
+        report = f"{host.runs}/{story}/.gate-reviews.txt"
+        flush()
+        code = self._kept(["--reviews", "--story", story], report, host.gate_path)
+        shutil.copy(report, f"{host.evidence(story)}/gate-reviews.{utc('%H%M%S')}.txt")
+        if code == 0:
+            os.remove(report)
+        return code
+
+    def _kept(self, argv: typing.List[str], report: str, gate_path: str) -> int:
+        """The gate's command line run with what it prints kept in <report> and shown on the terminal — in the
+        runner's process where it runs the gate, else as a process of its own."""
+        host = self._host
+        if host.runs_the_gate(gate_path):
+            return self._gate_here(argv, report)
+        env = child_environment({"FACTORY_SUITES_KEY": host.suites_key})
+        process = start([sys.executable, gate_path, *argv], stdout=PIPE, stderr=STDOUT, env=env)
+        assert process.stdout is not None
+        with open_raw(report, "wb") as kept:
+            for chunk in iter(process.stdout.readline, b""):
+                kept.write(chunk)
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.flush()
+        return process.wait()
+
     def _gate_here(self, argv: typing.List[str], report: str) -> int:
         """The stage's gate in the runner's process: what it prints, its errors among it, into the report and onto
         the terminal, as its process's lines would go; the suites key in the environment for this call alone."""
         before = os.environ.get("FACTORY_SUITES_KEY")
         os.environ["FACTORY_SUITES_KEY"] = self._host.suites_key
         try:
-            with open(report, "w", encoding="utf-8", newline="\n") as kept:
+            with open_utf8(report, "w") as kept:
                 both = _Both(kept, sys.stdout)
                 with contextlib.redirect_stdout(both), contextlib.redirect_stderr(both):
                     return self._host.gate_here(argv)

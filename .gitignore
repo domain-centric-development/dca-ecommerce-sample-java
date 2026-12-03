@@ -35,9 +35,6 @@ backlog/index.json
 __pycache__/
 *.pyc
 
-.claude/skills/dca-review
-.codex/skills/dca-review
-.opencode/skills/dca-review
 Thumbs.db
 .claude/skills/dca-audit
 /.dca-factory/*
@@ -87,7 +84,6 @@ Thumbs.db
 .codex/skills/context-map
 .codex/skills/e2e-testing
 .codex/skills/product-discovery
-.codex/skills/review-clean-code
 .codex/skills/review-ddd
 .codex/skills/review-hexagonal
 .codex/skills/testing
@@ -113,7 +109,6 @@ Thumbs.db
 .opencode/skills/context-map
 .opencode/skills/e2e-testing
 .opencode/skills/product-discovery
-.opencode/skills/review-clean-code
 .opencode/skills/review-ddd
 .opencode/skills/review-hexagonal
 .opencode/skills/testing
@@ -124,3 +119,8 @@ Thumbs.db
 .claude/skills/testing
 .codex/skills/skill-writing
 .opencode/skills/skill-writing
+.claude/skills/clean-code
+.claude/skills/review
+desktop.ini
+.codex/skills/review
+.opencode/skills/review

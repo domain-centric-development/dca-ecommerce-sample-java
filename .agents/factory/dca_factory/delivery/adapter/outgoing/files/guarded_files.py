@@ -9,14 +9,14 @@ import os
 import re
 import typing
 
+from .....sharedkernel.adapter.outgoing.platform.paths import posix, relative
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
 from .....sharedkernel.adapter.outgoing.markdown.sections import section_of
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, PROFILE_FILE
 from ....domain.model.guarded import GuardedChange, GuardedPattern, GuardedSet
 from ....domain.model.story_state import Detail
 from ....domain.model.story_words import Place
-from .run_marks import window_open
-from .snapshots import NOT_OBSERVED, git_tree, tree_changes
+from .change_sets import story_change, windows_change
 
 #: A line of the plan's `## Guarded changes`: `- \`<path>\` — <reason>`.
 GUARDED_LINE = re.compile(r"^\s*[-*]\s*`([^`]+)`\s*(?:[—–:-]+\s*(.*))?$")
@@ -28,7 +28,7 @@ UNWALKED = {".git", ".gradle", ".idea", ".vs", "build", "bin", "obj", "target", 
 
 def plain(path: str) -> str:
     """A path as the records write it: `/` between segments, no leading `./`."""
-    path = path.strip().strip("`").replace("\\", "/")
+    path = posix(path.strip().strip("`"))
     return path[2:] if path.startswith("./") else path
 
 
@@ -53,36 +53,16 @@ def announced_changes(runs: str, story_id: str) -> typing.Optional[typing.Tuple[
     return tuple(changes)
 
 
-def _rows(path: str) -> typing.Optional[typing.List[str]]:
-    if not os.path.isfile(path):
-        return None
-    text = read_text(path)
-    if text.startswith(NOT_OBSERVED):
-        return None
-    return [line.split("\t", 1)[1].strip() for line in text.splitlines() if "\t" in line]
-
-
 def story_changed(cwd: str, runs: str, story_id: str, checkouts: typing.Any = None) -> typing.Optional[typing.List[str]]:
-    """The paths a stage of the story changed that still differ from the story's base: in a stage record and in the
-    story's record — a path a stage put back drops out, and one a pipeline update changed between stages was no
-    stage's. While the shared builder's window is open, the tree against the base. None where nothing was recorded."""
-    folder = evidence_dir(runs, story_id)
-    base_file = os.path.join(folder, "base-tree")
-    if window_open(runs, story_id, "builder") and os.path.isfile(base_file):
-        base = read_text(base_file).strip()
-        now = git_tree(cwd, checkouts) if base and base != "none" else None
-        rows = tree_changes(cwd, base, now, runs) if now else None
-        if rows is not None:
-            return [path for _kind, path in rows]
-    staged: typing.Optional[typing.Set[str]] = None
-    for record in sorted(glob.glob(os.path.join(folder, "changed-*.txt"))):
-        rows_of = _rows(record)
-        if rows_of is not None:
-            staged = (staged or set()) | set(rows_of)
-    if staged is None:
+    """The paths a window of the story changed that still differ from the story's base — a path a window put back drops
+    out, and one a pipeline update changed between windows was no window's. Both from `change_sets`; None where
+    nothing was observed."""
+    made = windows_change(cwd, runs, story_id, checkouts)
+    if made is None:
         return None
-    story = _rows(os.path.join(folder, "changed.txt"))
-    return sorted(staged if story is None else staged & set(story))
+    story = story_change(cwd, runs, story_id, checkouts).change
+    places = {p.value for p in made.places()}
+    return sorted(places if story is None else places & {p.value for p in story.places()})
 
 
 def diff_sections(runs: str, story_id: str, paths: typing.Iterable[str]) -> typing.Dict[str, str]:
@@ -112,7 +92,7 @@ def present_files(cwd: str, patterns: typing.Iterable[GuardedPattern]) -> typing
     found: typing.List[Place] = []
     for root, dirs, names in os.walk(cwd):
         dirs[:] = sorted(d for d in dirs if d not in UNWALKED)
-        rel = os.path.relpath(root, cwd).replace(os.sep, "/")
+        rel = relative(root, cwd)
         for name in sorted(names):
             place = Place(name if rel == "." else f"{rel}/{name}")
             if any(p.covers(place) for p in patterns):

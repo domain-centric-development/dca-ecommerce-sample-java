@@ -6,18 +6,21 @@ from ....domain.model.stage import Role
 from ..pipeline.stage_rows import stage_of
 
 
+import contextlib
 import glob
 import os
 import time
 import typing
 from .story_layout import delivered_on, is_delivered, story_files, story_folder, story_id_of
-from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, JOURNAL, read_profile, resolve_profile
-from .journal_files import append_event, Event, journal_path, read_events
-from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_front_matter, read_text
+from .....sharedkernel.adapter.outgoing.profile.profile_files import journals_under, evidence_dir, JOURNAL, place, read_profile, resolve_profile
+from .journal_files import append_event, fold_journal, Event, journal_path, read_events
+from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError, read_front_matter, read_text
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
 from ....application.status.texts import parse_time
-from .run_marks import verdict_in
+from .hand_over_files import story_hand_over
 from .signals import journal_signal, latest_signal, plan_left_open, record_judge_signal
 from .stream_records import freeze_streams, frozen_streams, STREAM_VERSION
+from .windows import freeze_windows
 
 
 #: Every named rule's unit test at the test gate (WP-148 A): `<element>\t<rules>\t<selector>\t<verdict>` — `red`
@@ -57,6 +60,7 @@ def record_story(runs: str, story_id: str) -> typing.Optional[typing.Dict[str, s
         return None
     os.makedirs(os.path.dirname(journal), exist_ok=True)        # hand-overs from before the journal: it begins here
     freeze_streams(journal)
+    freeze_windows(journal)                     # the story's ender: a window its own ender did not record, now
     events = read_events(journal)
     folder = evidence_dir(runs, story_id)
     if not streams_current(events, folder):
@@ -79,7 +83,8 @@ def record_story(runs: str, story_id: str) -> typing.Optional[typing.Dict[str, s
                            named=sum(len([n for n in r[1].split(",") if n]) for r in rows))
     if latest_signal(events, "judge") is None:
         judge = os.path.join(runs, story_id, "judge.md")
-        if os.path.isfile(judge) and verdict_in(read_text(judge)) == "pass":
+        judged = story_hand_over(runs, story_id, stage_of(Role.JUDGES))
+        if judged is not None and judged.verdict.value == "pass":
             record_judge_signal(runs, story_id, read_text(judge))
         elif any(e["kind"] == "stage-start" and e["name"] in ("judge", "verifier") for e in events):
             unknown.append("judge")
@@ -120,7 +125,7 @@ def prune_raw(runs: str, epics: str, days: typing.Optional[int] = None,
         days = keep_days(read_profile(resolve_profile(None, os.getcwd())))
     limit = (now or time.time()) - days * 86400
     pruned: typing.List[typing.Tuple[str, int]] = []
-    candidates = [j for j in sorted(glob.glob(os.path.join(evidence_dir(runs, "*"), JOURNAL)))
+    candidates = [j for j in sorted(journals_under(evidence_dir(runs)))
                   if raw_material(os.path.dirname(j))]
     if not candidates:
         return pruned
@@ -146,6 +151,7 @@ def prune_raw(runs: str, epics: str, days: typing.Optional[int] = None,
         for name in raw:
             os.remove(name)
         append_event(journal, PRUNED, "-", f"files={len(raw)}", f"days={days}")
+        fold_journal(folder)                    # the story is delivered: its record is the committed journal
         pruned.append((story_id, len(raw)))
     return pruned
 
@@ -184,13 +190,22 @@ def ignore_journals_in(cwd: str, evidence: str) -> bool:
             return False
         at = lines.index(f"/{top}/*")
         lines[at + 1:at + 1] = [theme_line(top)]
-        with open(path, "w", encoding="utf-8", newline="") as handle:
-            handle.write("\n".join(lines) + "\n")
+        write_utf8(path, "\n".join(lines) + "\n")
         return True
     whole = [i for i, l in enumerate(lines) if l.strip().rstrip("/") in (f"/{top}", top)]
     if not whole:
         return False
     lines[whole[0]:whole[0] + 1] = wanted
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        handle.write("\n".join(lines) + "\n")
+    write_utf8(path, "\n".join(lines) + "\n")
     return True
+
+
+def keep_streams(runs: str) -> None:
+    """The ended processes' streams frozen into their journals and the old raw streams pruned — the runner's upkeep
+    before it takes the checkout; never a window's usage, which its ender records. Never fails the command it rides
+    on."""
+    for journal in journals_under(evidence_dir(runs)):
+        with contextlib.suppress(OSError, GateError, ValueError):
+            freeze_streams(journal)
+    with contextlib.suppress(OSError, GateError, ValueError):
+        prune_raw(runs, place("epics"))

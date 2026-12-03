@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .story_record import record_story
+
 import os
 import typing
 
@@ -57,7 +59,7 @@ class StageDeliveryFiles(StageDelivery):
 
     def acceptance(self, story: str, story_path: str) -> AcceptanceFacts:
         try:
-            if not acceptance_applies(self._cwd, self._runs, story, self._profile):
+            if not acceptance_applies(self._cwd, self._runs, story, self._profile, story_path):
                 return AcceptanceFacts(False, None, None)
             verdict, rid = acceptance_state(self._cwd, story, story_path)
         except GateError as error:
@@ -100,6 +102,11 @@ class StageDeliveryFiles(StageDelivery):
                 landing: Landing, close: typing.Callable[[], None]) -> None:
         home = factory_home() or self._cwd
         if landing is Landing.STORY:
-            commit_delivery(result, home, story, front, close)
+            def closed() -> None:
+                close()
+                # the journal becomes the story's record now, in the delivery's commit — left to the next update's
+                # migration, the line would wait uncommitted in the checkout
+                record_story(self._runs, story)
+            commit_delivery(result, home, story, front, closed)
             return
         publish_story(result, self._cwd, story_path, story, self._runs, claim_config_here(home) or {})

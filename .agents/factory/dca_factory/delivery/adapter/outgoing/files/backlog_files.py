@@ -23,10 +23,10 @@ from ....domain.model.story import StoryId
 from ....domain.model.story_state import Detail, Standing, StateName
 from .story_files import story_of
 from ..git.repository import git
-from ..git.worktrees import has_worktree, uncommitted_story
+from ..git.worktrees import has_worktree, uncommitted_stories
 from .epic_files import epic_graph, graph_of
 from .owned_files import run_owned
-from .run_marks import running_stages, stale_after, story_title
+from .run_marks import backlog_digest, holder_alive, running_stages, stale_after, story_title
 from .snapshots import DELETED, tree_snapshot
 from .story_facts_files import StoryFactsFiles
 from .story_layout import (
@@ -76,14 +76,17 @@ class BacklogFiles(BacklogFacts):
                 tuple(depends_on(front)), str(front.get("context", "")).strip(),
                 os.path.isfile(os.path.join(self.runs, story_id, stage_files()[stage_of(Role.TESTS)])),
                 has_worktree(story_id, self.home), StoryFactsFiles(self.cwd, self.runs, story_id, front, path, story),
-                story))
+                story, digest=backlog_digest(path)))
         return found
 
     def epics(self) -> EpicGraph:
         return graph_of(epic_graph(self.folder))
 
     def open_stages(self) -> typing.Sequence[OpenStage]:
-        return [OpenStage(story, stage, started) for story, stage, started in running_stages(self.runs)]
+        return [OpenStage(mark.story, mark.stage, mark.since, mark.holder) for mark in running_stages(self.runs)]
+
+    def holder_alive(self, holder: str) -> typing.Optional[bool]:
+        return holder_alive(holder)
 
     def main_line(self, stories: typing.Sequence[BacklogStory]) -> MainLineGit:
         return MainLineGit(self.cwd, self.home, self.runs, stories)
@@ -102,9 +105,13 @@ class MainLineGit(MainLine):
         self.cwd, self.home, self.runs = cwd, home, runs
         self.paths = {StoryId(s.key): s.path for s in stories}
         self.fronts = [s.front for s in stories]
+        self._uncommitted: typing.Optional[typing.Dict[str, str]] = None
 
     def uncommitted(self, story: StoryId) -> typing.Optional[Detail]:
-        why = uncommitted_story(self.home, self.paths[story])
+        # git is asked once for every story of the backlog, on the first question — never once per story
+        if self._uncommitted is None:
+            self._uncommitted = uncommitted_stories(self.home, list(self.paths.values()))
+        why = self._uncommitted[self.paths[story]]
         return Detail(why) if why else None
 
     def stray(self) -> typing.Tuple[Detail, ...]:

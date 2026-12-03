@@ -1,4 +1,4 @@
-contract: 39
+contract: 51
 # Stack profile — the only place in the pipeline that knows how this project builds and tests.
 # The gate and the pre-commit hook read it; a command that is not declared is skipped and named.
 
@@ -23,13 +23,11 @@ knowledge.read: guide/language-mappings/building-blocks.md
 
 # Who carries a stage's craft and a review perspective. A skill works in every agent tool; an
 # agent only where the tool has agents, and the stage then falls back to its own description.
-carrier.build: dca-modelling
+carrier.build: dca-modelling, review-ddd, review-hexagonal, clean-code, frontend
 carrier.glossary: ubiquitous-language
 carrier.domain: context-map
-carrier.test: testing
-review.ddd: review-ddd
-review.hexagonal: review-hexagonal
-review.clean-code: review-clean-code
+carrier.test: testing, e2e-testing
+carrier.tidy: clean-code
 
 # Where the project keeps its map; glossaries are the per-context glossary.md files.
 contextMap: docs/architecture/context-map.md
@@ -49,3 +47,10 @@ model.claude: opus
 
 # Only a story a person released is delivered: a draft, or a story without status:, never.
 release: required
+experimentalRules: **/dca-archunit.properties :: ^\s*dca\.rules\.experimental\s*=\s*(\S+)
+ruleSets: **/dca-archunit.properties :: ^\s*dca\.rules\.sets\s*=\s*(.+?)\s*$
+rulesOff: **/dca-archunit.properties :: ^\s*dca\.rules\.(?:off|warn|warn\.sets)\s*=\s*(.+?)\s*$
+refusedTypes.DCA-TAC-025: experimental :: a bare primitive, text or point in time in a domain type — each such field gets a value type
+refusedTypes.DCA-USE-022: experimental :: a bare primitive or text as a use case's result
+carrier.discover: product-discovery
+guarded: .githooks/** src/test-architecture/resources/dca-archunit.properties src/test-architecture/java/dev/domaincentric/sample/ecommerce/ArchitectureRulesTest.java

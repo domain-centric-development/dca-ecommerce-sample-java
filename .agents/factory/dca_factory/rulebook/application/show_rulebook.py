@@ -115,7 +115,7 @@ class ShowRulebookUseCase(ShowRulebookInputPort):
 
     def execute(self, query: ShowRulebookQuery) -> Model:
         book = Rulebook(self._decided.rules(), self._decided.rows(),
-                        self._decided.orders())
+                        self._decided.orders(), self._decided.routes())
         stage = StageName(query.stage) if query.stage else None
         kind = KindName(query.kind) if query.kind else None
         kinds = (kind,) if kind else book.kinds()
@@ -142,8 +142,10 @@ class ShowRulebookUseCase(ShowRulebookInputPort):
                   for k in kinds},
             refusals=refusals_model(journals.refusals(book.active())),
             outside=[r.id.value for r in book.outside() if r in chosen],
-            problems=[p.said.value for p in book.problems(self._instructed.citations(), self._instructed.rules())],
+            problems=[p.said.value for p in book.problems(self._instructed.citations(), self._instructed.rules())
+                      + book.recurred(self._findings.judged())],
             unexplained=[r.id.value for r in book.unexplained()],
+            unoriginated=[r.id.value for r in book.unoriginated()],
             story=self._story(book, query.story, journals, tracks) if query.story else None,
         )
 

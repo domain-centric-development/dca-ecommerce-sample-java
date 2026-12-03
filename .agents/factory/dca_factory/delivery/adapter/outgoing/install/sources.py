@@ -13,6 +13,10 @@ import os
 import re
 import typing
 
+from .....sharedkernel.adapter.outgoing.platform.files import read_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
+from .....sharedkernel.adapter.outgoing.platform.processes import home_folder
+
 #: The skills the method plugins renamed: <old> <new> <the plugin that shipped the old one>. A profile that still
 #: names an old one would run yesterday's copy without a word, so a run stops on it, and `update` removes a copy
 #: under the old name that nobody edited.
@@ -24,6 +28,7 @@ RENAMED_SKILLS = (
     ("ddd-modelling", "dca-modelling", "dca-core"),
     ("dca-bootstrap", "dca-init", "dca-core"),
     ("dca-scaffold", "dca-new", "dca-core"),
+    ("review-clean-code", "clean-code", "dca-craft"),
 )
 RENAMED_KEYS = (("review.domain", "review.ddd"), ("review.boundaries", "review.hexagonal"),
                 ("review.craft", "review.clean-code"))
@@ -36,13 +41,12 @@ GATE_IN_SKILLS = os.path.join("factory-run", "scripts", "story-gate.py")
 
 
 def gate_field(path: str, field: str) -> typing.Optional[str]:
-    """<field> (VERSION, CONTRACT) of the release whose gate is <path>: from the gate where it names it, else from the
-    version stamp beside it; None without the file, "" without the line."""
+    """<field> (VERSION, CONTRACT) of the release whose gate is <path>, read from its one version stamp beside it
+    (`dca_factory/contract.py`) — never from a literal anywhere else; None without the gate or the stamp, "" without the
+    line."""
     if not os.path.isfile(path):
         return None
-    source = path
-    if not re.search(rf"^{field} = ", read(path), re.M):
-        source = os.path.join(os.path.dirname(path), "dca_factory", "contract.py")
+    source = os.path.join(os.path.dirname(path), "dca_factory", "contract.py")
     if not os.path.isfile(source):
         return None
     found = re.search(rf"^{field} = *(.*)$", read(source), re.M)
@@ -51,8 +55,7 @@ def gate_field(path: str, field: str) -> typing.Optional[str]:
 
 def read(path: str) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            return handle.read()
+        return read_utf8(path, errors="replace")
     except OSError:
         return ""
 
@@ -72,17 +75,9 @@ def newer(candidate: str, than: str) -> bool:
     return candidate != than and later(than, candidate) == candidate
 
 
-def slashed(path: str) -> str:
-    return path.replace(os.sep, "/")
-
-
 def is_cache(path: str) -> bool:
     """A plugin cache's skill folder: `<cache>/<marketplace>/<plugin>/<version>/skills`."""
-    return fnmatch.fnmatchcase(slashed(path), "*/plugins/cache/*/*/*/skills")
-
-
-def home() -> str:
-    return os.environ.get("HOME") or os.path.expanduser("~")
+    return fnmatch.fnmatchcase(posix(path), "*/plugins/cache/*/*/*/skills")
 
 
 def plugin_skills(own: str, tool_dirs: typing.Sequence[str]) -> typing.Optional[str]:
@@ -94,7 +89,7 @@ def plugin_skills(own: str, tool_dirs: typing.Sequence[str]) -> typing.Optional[
     best: typing.Optional[str] = None
     best_version = ""
     candidates = [os.environ.get("FACTORY_PLUGIN_DIR", ""), own, *tool_dirs,
-                  *sorted(glob.glob(os.path.join(home(), ".claude", "plugins", "cache", "*", "dca-factory", "*",
+                  *sorted(glob.glob(os.path.join(home_folder(), ".claude", "plugins", "cache", "*", "dca-factory", "*",
                                                  "skills")))]
     for candidate in candidates:
         if not candidate or not os.path.isfile(os.path.join(candidate, GATE_IN_SKILLS)):
@@ -102,7 +97,7 @@ def plugin_skills(own: str, tool_dirs: typing.Sequence[str]) -> typing.Optional[
         # through the skill, not the folder: a project's skill folder holds one link per skill, so the folder resolves
         # to the project itself while its `factory-run` resolves to where the pipeline is
         found = os.path.dirname(os.path.realpath(os.path.join(candidate, "factory-run")))
-        if fnmatch.fnmatchcase(slashed(candidate), ".*/skills") and inside(found, root):
+        if fnmatch.fnmatchcase(posix(candidate), ".*/skills") and inside(found, root):
             continue
         version = gate_field(os.path.join(found, GATE_IN_SKILLS), "VERSION") or ""
         if best is None or later(best_version, version) != best_version:
@@ -112,7 +107,7 @@ def plugin_skills(own: str, tool_dirs: typing.Sequence[str]) -> typing.Optional[
 
 def inside(path: str, root: str) -> bool:
     """<path> lies in <root> (`case "$path/" in "$root"/*`)."""
-    return slashed(path + "/").startswith(slashed(root) + "/")
+    return posix(path + "/").startswith(posix(root) + "/")
 
 
 def source_kind(source: str) -> str:
@@ -176,8 +171,8 @@ def presets_dir(skills: typing.Optional[str], own: str, tool_dirs: typing.Sequen
     return folder if os.path.isdir(folder) else None
 
 
-def method_skill_names(presets: str, own: str, tool_dirs: typing.Sequence[str]) -> typing.List[str]:
-    """The skill names of the method plugins beside the pipeline whose presets are in <presets>."""
+def method_skill_folders(presets: str, own: str, tool_dirs: typing.Sequence[str]) -> typing.List[str]:
+    """The skill folders of the method plugins beside the pipeline whose presets are in <presets>."""
     if presets and os.path.isfile(os.path.join(presets, "..", "..", "scripts", "story-gate.py")):
         skills = os.path.abspath(os.path.join(presets, "..", "..", ".."))
     elif os.path.isfile(os.path.join(own, GATE_IN_SKILLS)):
@@ -186,6 +181,11 @@ def method_skill_names(presets: str, own: str, tool_dirs: typing.Sequence[str]) 
         skills = plugin_skills(own, tool_dirs) or ""
         if not skills:
             return []
-    names = {os.path.basename(os.path.dirname(entry)) for folder in method_skill_dirs(skills)
+    return method_skill_dirs(skills)
+
+
+def method_skill_names(presets: str, own: str, tool_dirs: typing.Sequence[str]) -> typing.List[str]:
+    """The skill names of the method plugins beside the pipeline whose presets are in <presets>."""
+    names = {os.path.basename(os.path.dirname(entry)) for folder in method_skill_folders(presets, own, tool_dirs)
              for entry in glob.glob(os.path.join(folder, "*", "SKILL.md")) if os.path.isfile(entry)}
     return sorted(names)

@@ -12,7 +12,7 @@ from .person import Person
 from .question_tag import QuestionTag
 from .stage import StageName
 from .story import StoryId
-from .story_words import Detail
+from .story_words import Detail, Place
 
 
 class RecordId(Id):
@@ -129,12 +129,26 @@ class Given(Value):
 ACCEPTED = Given("accepted")
 
 
+
+class AnswerKind(enum.Enum):
+    """What an answer gives: an option the record offers (`option:`), or the person's words (`answer:`)."""
+
+    OPTION = "option"
+    WORDS = "answer"
+
+
 class Answer(Value):
     """The person's answer, who gave it and when."""
 
     given: Given
     by: Person
     at: Moment
+    #: why the person chose it, where they said
+    why: typing.Optional[Detail] = None
+    #: the stage the answer applies at, where the person named one — else the stage that asked
+    applies: typing.Optional[StageName] = None
+    #: an option the record offers, or the person's words — the line it is written under
+    kind: AnswerKind = AnswerKind.WORDS
 
 
 class QuestionAnswered(DomainEvent):
@@ -228,6 +242,22 @@ class NotOpen(DomainException):
         self.record = record
 
 
+class OwnWordsEmpty(DomainException):
+    """An answer in the person's own words has words."""
+
+    def __init__(self, record: RecordId) -> None:
+        super().__init__(f"{record.value} — own words are empty")
+        self.record = record
+
+
+class OwnWordsNotForAcceptance(DomainException):
+    """An acceptance is accepted or corrected — `accept`, never own words."""
+
+    def __init__(self, record: RecordId) -> None:
+        super().__init__(f"{record.value} is an acceptance — `accept --correct` takes its words")
+        self.record = record
+
+
 class OptionNotOffered(DomainException):
     """An option is one the record offers."""
 
@@ -258,6 +288,12 @@ class RecordContent(Value):
     option_lines: typing.Tuple[OptionLine, ...] = ()
     #: the kind of question as the asking stage wrote it (`tag:`), "" where it wrote none
     tag: Detail = Detail("")
+    #: the stage that asked it (`stage:`), None for a record no stage asked
+    asked_by: typing.Optional[StageName] = None
+    #: the stage whose run the answer reaches — the one it names (`applies:`), else the one that asked
+    applies_at: typing.Optional[StageName] = None
+    #: the record as written, front matter aside — what names the files an answer is about
+    text: Detail = Detail("")
 
     def known_tag(self) -> typing.Optional[QuestionTag]:
         """The tag the record names, when it is one of the factory's list; None otherwise."""
@@ -391,6 +427,15 @@ class DecisionRecord(AggregateRoot[RecordId]):
             return self.corrects()
         return self._kind is RecordKind.QUESTION and self._state.answered
 
+    def reaches(self, stage: StageName, place: typing.Optional[Place] = None) -> bool:
+        """The one point that decides whether this record's answer changes or waives a check (WP-243 #26): an answered
+        record (or one applied) reaches the stage it applies at — the one its answer names (`applies:`), else the one
+        that asked —, and a file only where it names it, by its path or by its file name standing as a word of its
+        own. Every gate and every step asks here; none reads a record itself."""
+        if not self._state.answered or self._content.applies_at != stage:
+            return False
+        return place is None or names_file(self._content.text, place)
+
     def answer(self, answer: Answer) -> None:
         """The person's answer, once: a record answered or applied takes no second one."""
         if self._state in ANSWERED_STATES:
@@ -430,13 +475,36 @@ class DecisionRecord(AggregateRoot[RecordId]):
         first = line.value.strip().strip("`*").split()
         return bool(first) and first[0].strip("`*").lower() in SETTLES_ALONE
 
-    def choose(self, option: OptionKey, by: Person, at: Moment) -> None:
-        """A person's choice among the options of an open record — the option is the whole answer."""
+    def choose(self, option: OptionKey, by: Person, at: Moment, why: typing.Optional[Detail] = None,
+               applies: typing.Optional[StageName] = None) -> None:
+        """A person's choice among the options of an open record — the option is the whole answer, the reason and the
+        stage it applies at kept beside it where the person gave them."""
         if self._state is not DecisionState.OPEN:
             raise NotOpen(self._id, self._state)
         if option not in self._options:
             raise OptionNotOffered(self._id, option, self._options)
-        self.answer(Answer(Given(option.value), by, at))
+        self.answer(Answer(Given(option.value), by, at, why, applies, AnswerKind.OPTION))
+
+    def answer_in_own_words(self, words: Detail, by: Person, at: Moment,
+                            applies: typing.Optional[StageName] = None) -> None:
+        """A person's answer in their own words where no option says it — `answer: <words>`, no `option:`; the stage
+        that asked reads them as its instruction."""
+        if self._kind is RecordKind.ACCEPTANCE:
+            raise OwnWordsNotForAcceptance(self._id)
+        if self._state is not DecisionState.OPEN:
+            raise NotOpen(self._id, self._state)
+        said = " ".join(words.value.split())
+        if not said:
+            raise OwnWordsEmpty(self._id)
+        self.answer(Answer(Given(said), by, at, None, applies))
+
+    def correct(self, correction: Detail, by: Person, at: Moment) -> None:
+        """An acceptance answered with the person's correction: the delivery is not yet what they wanted."""
+        if self._kind is not RecordKind.ACCEPTANCE:
+            raise NoAcceptance(self._id)
+        if Given(correction.value).accepts():
+            raise ValueError("a correction that begins with `accept` reads as an acceptance")
+        self.answer(Answer(Given(correction.value), by, at))
 
     def accept(self, by: Person, at: Moment) -> None:
         """An acceptance answered `accepted`: the delivery is what the person wanted."""
@@ -458,3 +526,10 @@ class JudgedDefect(Value):
 
     where: Detail
     severity: Detail
+
+
+def names_file(text: Detail, place: Place) -> bool:
+    """The text names the file: its path anywhere, or its file name standing as a word of its own."""
+    rel = place.value.replace("\\", "/")
+    base = rel.rsplit("/", 1)[-1]
+    return rel in text.value or re.search(rf"(?<![\w./-]){re.escape(base)}(?![\w.-])", text.value) is not None

@@ -1,7 +1,7 @@
 """The web host (WP-91): one page in front of the factory, bound to this machine alone, opened with a token of its
 start. It shows every context at once and decides nothing: the views are the factory's own JSON, read through
-`factory-cli.py`, a process per call, so the page shows exactly what `factory.sh` shows; every press writes a request
-through its use case. 127.0.0.1 only, a random token per start in the URL and on every call, the Host and, for a
+`factory-cli.py`, a process per call, so the page shows exactly what `factory.sh` shows; every press runs the verb
+`factory.sh` runs for it — settled at once where the factory can, queued as a request where a skill must work it. 127.0.0.1 only, a random token per start in the URL and on every call, the Host and, for a
 write, the Origin checked: no other web page can read the factory or write to it.
 """
 
@@ -17,24 +17,23 @@ import secrets
 import signal
 import socket
 import socketserver
-import subprocess
 import sys
+import tempfile
 import threading
 import time
 import typing
 import urllib.parse
 import zlib
 
-from .....building_blocks import UseCaseException
-from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
+from .....sharedkernel.adapter.outgoing.platform.files import read_raw, write_raw
+from .....sharedkernel.adapter.outgoing.platform.processes import (
+    DEVNULL, PIPE, REUSE_ADDRESS, TimeoutExpired, child_environment, run, start)
 from ....application.status.show_project_file import ShowProjectFileQuery, ShowProjectFileInputPort
+from ....application.requests.show_wish_file import ShowWishFileQuery, ShowWishFileInputPort
 from ....application.status.follow_factory_log import FollowFactoryLogQuery, FollowFactoryLogInputPort
 from ....domain.model.handed_file import MAX_BYTES, MAX_FILES
 from ....domain.model.shown_file import FileNotShown, Refusal, ShownAs
-from ....application.requests.retry_request import RetryRequestCommand, RetryRequestInputPort
-from ....application.requests.take_back_request import TakeBackRequestCommand, TakeBackRequestInputPort
-from ....application.requests.write_request import WriteRequestCommand, WriteRequestInputPort
-from ....application.shared.requests import DuplicateRequest, ID_WORD, KINDS, RequestRefused
+from ....application.shared.requests import ID_WORD, KINDS
 from . import fixtures
 from .page import FAVICON, PAGE, SCRIPT_HASH
 
@@ -44,9 +43,7 @@ class WebRoot(typing.Protocol):
     imported."""
 
     def show_project_file(self, cwd: str) -> ShowProjectFileInputPort: ...
-    def write_request(self, cwd: str) -> WriteRequestInputPort: ...
-    def take_back_request(self, cwd: str) -> TakeBackRequestInputPort: ...
-    def retry_request(self, cwd: str) -> RetryRequestInputPort: ...
+    def show_wish_file(self, cwd: str) -> ShowWishFileInputPort: ...
     def follow_factory_log(self, cwd: str) -> FollowFactoryLogInputPort: ...
 
     # the page's process, as the factory keeps its own: its file under the factory's folder, the time, who asks
@@ -90,11 +87,6 @@ def free_port(cwd, wanted=None):
         if bindable(port):
             return port
     return None
-
-
-#: A port the page left a moment ago (TIME_WAIT) is its own again at once, so a bookmark holds across a restart; on
-#: Windows the option would let another process bind the same port beside it, so there it stays off.
-REUSE_ADDRESS = os.name != "nt"
 
 
 def bindable(port):
@@ -216,7 +208,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
             with contextlib.suppress(OSError):
                 process.terminate()
         for process in followers:
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            with contextlib.suppress(OSError, TimeoutExpired):
                 process.wait(timeout=5)
 
 
@@ -228,6 +220,7 @@ VIEWS = {
     "decisions": lambda q: ["--list-decisions", "--format", "json"],
     "discover": lambda q: ["--discover-list", "--format", "json"],
     "requests": lambda q: ["--requests", "--format", "json"],
+    "wish": lambda q: ["--requests", "--wish", q["id"], "--format", "json"],
     "help": lambda q: ["--help-view", "--format", "json"],
     "spec-delta": lambda q: ["--spec-delta", q["id"], "--format", "json"],
     "spec": lambda q: ["--spec", "--format", "json", "--health"],
@@ -250,19 +243,17 @@ NOT_SHOWN = {Refusal.FORM: 400, Refusal.NOTHING: 404, Refusal.TOO_LARGE: 413, Re
 
 
 def cli_env():
-    env = dict(os.environ)
-    env.pop("FACTORY_HOME", None)
+    env = child_environment({"FACTORY_HOME": None})
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
 
 
-def run_cli(project, argv, timeout=60):
+def run_cli(project, argv, timeout=60, given=None):
     try:
-        done = subprocess.run([sys.executable, wiring.cli_path(), *argv], cwd=project, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, env=cli_env())
-    except subprocess.TimeoutExpired:
+        done = run([sys.executable, wiring.cli_path(), *argv], project, timeout=timeout, env=cli_env(), input=given)
+    except TimeoutExpired:
         return 124, "", f"factory-cli.py {' '.join(argv)} took longer than {timeout}s"
-    return done.returncode, done.stdout, done.stderr
+    return done.code, done.out, done.err
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -360,7 +351,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.follow(query)
         if url.path == "/api/file":
             return self.project_file((query.get("path") or [""])[0])
+        if url.path == "/api/wish-file":
+            return self.wish_file((query.get("wish") or [""])[0], (query.get("name") or [""])[0])
         return self.refuse(404, "no such view")
+
+    def wish_file(self, wish, name):
+        """A file of a wish's (WP-234) — handed over beside its words, or kept in its draft's `files/` —, by the name
+        the factory kept it under, as `ShowWishFile` shows it."""
+        if self.server.fixture:                       # a fixture keeps no file: its one picture is drawn
+            data = fixtures.sketch_png()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.common_headers()
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+            self.end_headers()
+            self.wfile.write(data)
+            return None
+        try:
+            with in_project(self.server.project):
+                shown = wiring.show_wish_file(self.server.project).execute(ShowWishFileQuery(wish, name))
+        except FileNotShown as refused:
+            return self.refuse(NOT_SHOWN[refused.refusal], str(refused))
+        return self.shown_file(shown)
 
     def project_file(self, given):
         """A file a record, a report or a story names (WP-184), as `ShowProjectFile` shows it — the domain decides
@@ -371,6 +384,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 shown = wiring.show_project_file(self.server.project).execute(ShowProjectFileQuery(given))
         except FileNotShown as refused:
             return self.refuse(NOT_SHOWN[refused.refusal], str(refused))
+        return self.shown_file(shown)
+
+    def shown_file(self, shown):
         page = shown.shown_as is ShownAs.PAGE
         kind = shown.kind.value
         self.send_response(200)
@@ -408,8 +424,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if os.path.dirname(os.path.abspath(path)) != self.server.theme or not os.path.isfile(path):
             return None
         try:
-            with open(path, "rb") as handle:
-                return handle.read()
+            return read_raw(path)
         except OSError:
             return None
 
@@ -441,10 +456,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for key, value in values.items():
             if not ID_WORD.match(value):
                 return self.refuse(400, f"{key}: {value!r} is no id")
-        if name in ("story", "epic", "spec-delta") and not values.get("id"):
+        if name in ("story", "epic", "spec-delta", "wish") and not values.get("id"):
             return self.refuse(400, f"the {name} view names an id")
         if self.server.fixture and name not in fixtures.LIVE_VIEWS:
-            canned = fixtures.view(self.server.fixture, name)
+            canned = fixtures.view(self.server.fixture, name, values.get("id", ""))
             return self.json(200, canned) if canned is not None else self.refuse(404, f"the fixture has no view {name}")
         code, out, error = run_cli(self.server.project, VIEWS[name](values))
         start = out.find("{")
@@ -482,8 +497,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        process = subprocess.Popen(argv, cwd=self.server.project, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   env=cli_env())
+        process = start(argv, self.server.project, stdout=PIPE, stderr=DEVNULL, env=cli_env())
         with self.server.followers_lock:
             self.server.followers.add(process)
         lines = queue.Queue()
@@ -512,7 +526,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             with self.server.followers_lock:
                 self.server.followers.discard(process)
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            with contextlib.suppress(OSError, TimeoutExpired):
                 process.terminate()
                 process.wait(timeout=5)
 
@@ -583,43 +597,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
         project = self.server.project
         by = " ".join(str(body.get("by") or "").split())[:80] or wiring.default_by(project)
         if url.path == "/api/request":
-            fields = {k: str(body[k]) for k in REQUEST_FIELDS if body.get(k)}
-            try:
-                files = tuple((str(f.get("name") or "file"), base64.b64decode(str(f.get("data") or ""), validate=True))
-                              for f in (body.get("files") or []) if isinstance(f, dict))
-            except (ValueError, TypeError):
-                return self.refuse(400, "a file goes as {name, data}, its data base64")
-            try:
-                with in_project(project):
-                    written = wiring.write_request(project).execute(
-                        WriteRequestCommand(str(body.get("kind", "")), fields, str(body.get("words") or ""), by, files))
-            except DuplicateRequest as same:
-                return self.json(200, dict(id=same.existing, duplicate=True, message=str(same)))
-            except (UseCaseException, GateError) as error:
-                return self.refuse(400, str(error))
-            requests_worker(project, by)                # a worker that ended meanwhile starts again for it
-            # the path is the project's — anchored there, so a server started on another drive (Windows) still answers
-            shown = os.path.relpath(os.path.join(project, written.path), project).replace(os.sep, "/")
-            return self.json(201, dict(id=written.id, path=shown))
+            return self.press(project, body, by)
         if url.path in ("/api/requests/drop", "/api/requests/retry"):
             request_id = str(body.get("id", ""))
-            try:
-                with in_project(project):
-                    if url.path.endswith("drop"):
-                        wiring.take_back_request(project).execute(TakeBackRequestCommand(request_id))
-                    else:
-                        wiring.retry_request(project).execute(RetryRequestCommand(request_id))
-            except (RequestRefused, OSError) as error:
-                return self.refuse(400, str(error))
+            if not ID_WORD.match(request_id):
+                return self.refuse(400, f"{request_id!r} is no request id")
+            code, out, error = run_cli(project, ["--requests", "--drop" if url.path.endswith("drop") else "--retry",
+                                                 request_id])
+            if code != 0:
+                return self.refuse(400, (error or out).strip().removeprefix("factory: "))
             return self.json(200, dict(id=request_id))
         if url.path == "/api/up":
             code, out, error = run_cli(project, ["--up", "--by", by], timeout=60)
+            return self.json(200 if code == 0 else 500, dict(exit=code, output=(out + error).strip()))
+        if url.path == "/api/drain":
+            code, out, error = run_cli(project, ["--drain", "--by", by] + (["--down"] if body.get("down") else []),
+                                       timeout=30)
             return self.json(200 if code == 0 else 500, dict(exit=code, output=(out + error).strip()))
         if url.path == "/api/down":
             code, out, error = run_cli(project, ["--down", "--no-wait", "--by", by] + (["--now"] if body.get("now") else []),
                                        timeout=30)
             return self.json(200 if code == 0 else 500, dict(exit=code, output=(out + error).strip()))
         return self.refuse(404, "no such write")
+
+    def press(self, project, body, by):
+        """A press as `factory.sh request … --settle` runs it: settled at once where the factory can — an answer, an
+        acceptance —, written as a request only where a skill must work it (exit 3); its files go as `--file`."""
+        argv = ["--request", str(body.get("kind", "")), "-", "--by", by, "--format", "json"]
+        for key in REQUEST_FIELDS:
+            if body.get(key):
+                argv += [f"--{key}", str(body[key])]
+        words = str(body.get("words") or "")
+        code, out, error = run_cli(project, argv + ["--settle"], given=words)
+        if code == 3:
+            with tempfile.TemporaryDirectory() as folder:
+                try:
+                    for index, handed in enumerate(f for f in (body.get("files") or []) if isinstance(f, dict)):
+                        name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(str(handed.get("name") or "file")))
+                        place = os.path.join(folder, str(index), name.lstrip(".") or "file")
+                        os.makedirs(os.path.dirname(place))
+                        write_raw(place, base64.b64decode(str(handed.get("data") or ""), validate=True))
+                        argv += ["--file", place]
+                except (ValueError, TypeError):
+                    return self.refuse(400, "a file goes as {name, data}, its data base64")
+                code, out, error = run_cli(project, argv, given=words)
+            if code == 0:
+                requests_worker(project, by)        # a worker that ended meanwhile starts again for it
+        if code != 0:
+            return self.refuse(400, (error or out).strip().removeprefix("factory: "))
+        try:
+            answer = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return self.refuse(500, f"no answer from `factory.sh request`: {out.strip()[-200:]}")
+        if answer.get("duplicate") or answer.get("queued"):
+            return self.json(200, dict(id=answer.get("id"), duplicate=True, message=answer.get("message", "")))
+        if "settled" in answer:
+            return self.json(200, dict(id=answer.get("id"), settled=True, commit=answer.get("commit", "")))
+        return self.json(201, dict(id=answer.get("id"), path=answer.get("path", "")))
 
     def do_HEAD(self):
         self.refuse(405, "GET or POST")

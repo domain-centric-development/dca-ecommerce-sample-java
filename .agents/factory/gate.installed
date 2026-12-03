@@ -1,5 +1,8 @@
 plugin: dca-factory
-version: 0.195.2
-contract: 39
+version: 0.264.0
+contract: 51
 files: story-gate.py factory-cli.py observe.py factory.sh dca_factory/ workflow/
-sha256: 13af6371348e872b906f6305f49522895473a5c7ec298c4bb51a680e3c6fced9
+sha256: 1149698f324e73be866542c46be219079c9dbaeb9ec708cf6eda3cdb32d277ad
+skills: .claude/skills link checkout factory-backlog factory-decisions factory-discover factory-help factory-run factory-setup factory-status factory-update factory-verify clean-code context-map dca-knowledge dca-modelling review review-ddd review-hexagonal testing ubiquitous-language product-discovery
+skills: .codex/skills link checkout factory-backlog factory-decisions factory-discover factory-help factory-run factory-setup factory-status factory-update factory-verify dca-add dca-audit dca-describe dca-discipline dca-init dca-knowledge dca-modelling dca-new adr clean-code context-map e2e-testing frontend product-discovery review review-ddd review-hexagonal skill-writing testing ubiquitous-language
+skills: .opencode/skills link checkout factory-backlog factory-decisions factory-discover factory-help factory-run factory-setup factory-status factory-update factory-verify dca-add dca-audit dca-describe dca-discipline dca-init dca-knowledge dca-modelling dca-new adr clean-code context-map e2e-testing frontend product-discovery review review-ddd review-hexagonal skill-writing testing ubiquitous-language

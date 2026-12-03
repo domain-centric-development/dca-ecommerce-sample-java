@@ -55,6 +55,9 @@ KINDS = (
          about="the person's words become a backlog item — a story, a task, a finding settled — kept as a draft"),
     Kind("release", keys=("story|epic",), skill="factory-backlog",
          about="release drafts — stories by id, or every draft of an epic — where the question pass leaves nothing open"),
+    Kind("reread", keys=("story",), skill="factory-backlog",
+         about="the fresh readers read a released story again whose review is stale — on an earlier text of the story "
+               "or of a source it cites —; it stays released where they leave nothing open"),
     Kind("stories", keys=("epic",), skill="factory-backlog", creates=True, about="cut the next stories of an epic, as drafts"),
     Kind("journey", keys=("epic",), skill="factory-backlog", creates=True, about="propose the journey of a delivered epic"),
     Kind("describe", words="required", skill="description", creates=True,
@@ -72,7 +75,6 @@ KINDS = (
          about="give every findings row from before contract 39 its class once — target, type, qualifier from the "
                "judge's lists; nothing else of the rows changes"),
     Kind("run", keys=("story",), about="run a story now — from where its files say, or `from:` a stage"),
-    Kind("stop", about="the factory ends after the running stage"),
 )
 
 
@@ -91,6 +93,13 @@ def named_files(requests: typing.Iterable["RequestFacts"]) -> typing.List[Handed
     return found
 
 
+#: Who asks a `reread` the runner writes: the factory itself — the person's release stands, nobody asked again.
+FACTORY_ASKS = "factory"
+
+#: The kinds whose question leaves the stories they name drafts: a release, and a re-read of a released story.
+RELEASING_KINDS = ("release", "reread")
+
+
 #: A story, an epic, a record, a topic or a proposal as a request names it: one word, no path.
 ID_WORD = re.compile(r"^[A-Za-z0-9][\w.#-]*$")
 
@@ -102,6 +111,17 @@ STATES = tuple(state.value for state in RequestState if state not in (RequestSta
 PENDING = ("queued", "running", "waiting")
 
 
+def counts_by_state(requests: typing.Iterable[RequestFacts]) -> typing.Dict[str, int]:
+    """How many requests stand in each state a person still sees, in the order of `STATES`."""
+    states = [r["state"] for r in requests]
+    return {s: states.count(s) for s in STATES}
+
+
+def pending_of(requests: typing.Iterable[RequestFacts]) -> typing.List[RequestFacts]:
+    """The requests not done - queued, running or waiting - in the order given."""
+    return [r for r in requests if r["state"] in PENDING]
+
+
 def operations_of(state: str) -> typing.List[str]:
     """What a person can do with a request in this state — `factory.sh requests --retry/--drop`, the page's buttons."""
     return [operation.value for operation in RequestState(state).operations()] if state in STATES \
@@ -109,8 +129,9 @@ def operations_of(state: str) -> typing.List[str]:
 
 
 #: Where a question a request's skill asks back is answered: beside what the request was about — a discovery's on the
-#: discover tab, the description's on describe —; every other on decide, beside the stories.
-PLACE_OF_KIND = {"discover": "discover", "describe": "describe"}
+#: discover tab, the description's on describe, a wish's in its own thread (`wish`, on backlog) —; every other on
+#: decide, beside the stories.
+PLACE_OF_KIND = {"discover": "discover", "describe": "describe", "wish": "wish"}
 
 
 def place_of(request_id: str) -> str:

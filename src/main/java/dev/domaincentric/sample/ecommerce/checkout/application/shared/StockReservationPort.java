@@ -45,6 +45,7 @@ public interface StockReservationPort extends OutputPort {
    * Gives back what {@link #reserve(List)} reserved for these lines.
    *
    * @param lines the lines that were reserved
+   * @throws StockReleaseFailedException when Inventory could not take the stock back
    */
   void release(List<Line> lines);
 }

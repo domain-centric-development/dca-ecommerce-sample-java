@@ -18,26 +18,71 @@ import re
 import sys
 import typing
 
+from .....sharedkernel.adapter.outgoing.platform.files import read_utf8, write_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
+from .....sharedkernel.adapter.outgoing.profile.profile_files import retired_profile_key
+from ....domain.model.stack_profile import CARRIER_KEY
+from ..files.skill_rules import SKILL_FOLDERS, folder_rules
+
 Values = typing.Dict[str, str]
 
 #: The roles a method skill fills, and what the role needs: the architecture governance a preset detects
-#: (`governance`), a browser surface (`frontend`), or nothing (`-`). A line is written only where the skill is
-#: installed beside the pipeline — a named carrier that is missing stops a run — and stays commented out otherwise, so
-#: resolution by description applies.
+#: (`governance`), a browser surface (`frontend`), a browser runner (`browser`), skills the project writes itself
+#: (`skills`), nothing (`-`), or the person's choice alone (`chosen`: `setup --check` proposes the line, setup never
+#: writes it). A key may list several skills (`carrier.build: dca-modelling, clean-code`); a skill may
+#: carry several stages (clean-code in build and tidy). A line is written only where the skill is installed beside the
+#: pipeline — a named carrier that is missing stops a run — and stays commented out otherwise, so resolution by
+#: description applies. Of the skills the stages that write the change carry (plan, test, build, tidy), those that
+#: declare rule ids (`{#<skill>/<slug>}`, read from their files) are the project's rule sets: no list of them is kept.
+#: This table is also where a skill belongs when the profile does not carry it — `setup --check`'s proposal and
+#: `factory.sh update`'s dissolving of the retired `rule_sets:` and `reviews:` read it (`carrier_keys_of`). No guard
+#: written: the rule suite holds the invariants at the gate, and a skill read on every build costs more than what it
+#: adds there; the guard is proposed where installed, and a project that wants one names `carrier.guard:` itself. A first profile names the frontend craft in build whatever
+#: detection finds (`Detection.first`): a new project has no page yet to detect.
 CARRIERS = (
     ("knowledge", "dca-knowledge", "governance"),
     ("carrier.plan", "dca-modelling", "governance"),
+    ("carrier.test", "testing", "-"),
+    ("carrier.test", "e2e-testing", "browser"),
     ("carrier.build", "dca-modelling", "governance"),
-    ("carrier.guard", "dca-discipline", "governance"),
-    ("review.ddd", "review-ddd", "-"),
-    ("review.hexagonal", "review-hexagonal", "-"),
-    ("review.clean-code", "review-clean-code", "-"),
+    ("carrier.build", "review-ddd", "-"),
+    ("carrier.build", "review-hexagonal", "-"),
+    ("carrier.build", "clean-code", "-"),
+    ("carrier.build", "frontend", "frontend"),
+    ("carrier.build", "skill-writing", "skills"),
+    ("carrier.tidy", "clean-code", "-"),
+    ("carrier.guard", "dca-discipline", "chosen"),
     ("carrier.glossary", "ubiquitous-language", "-"),
     ("carrier.domain", "context-map", "-"),
-    ("carrier.test", "testing", "-"),
     ("carrier.discover", "product-discovery", "-"),
-    ("carrier.frontend", "frontend", "frontend"),
 )
+#: Where a skill with rule ids belongs that `CARRIERS` does not place: the stage that writes production code.
+DEFAULT_CARRIER = "carrier.build"
+#: Skills with rule ids that are no stage's carrier: a person runs them over a project, a context or a diff — never
+#: proposed for a carrier line, never placed by the migration.
+NO_CARRIER = ("dca-audit", "dca-init", "dca-new", "dca-add", "dca-describe")
+
+
+def carrier_keys_of(skill: str) -> typing.List[str]:
+    """The carrier keys <skill> (a `plugin:` prefix allowed) belongs under — its rows in `CARRIERS`, none for a skill
+    in `NO_CARRIER`, else build."""
+    name = skill.rsplit(":", 1)[-1]
+    if name in NO_CARRIER:
+        return []
+    return list(dict.fromkeys(key for key, carried, _needs in CARRIERS if carried == name)) or [DEFAULT_CARRIER]
+
+
+def list_words(value: str) -> typing.List[str]:
+    """The skills a carrier value names, as written, once each — a comma list, brackets around it or not."""
+    return list(dict.fromkeys(word for word in re.split(r"[,\s\[\]]+", value) if word))
+
+
+def carried_by(profile: Values) -> typing.Set[str]:
+    """Every skill a carrier key of <profile> names, without a `plugin:` prefix."""
+    return {word.rsplit(":", 1)[-1] for key, value in profile.items() if CARRIER_KEY.match(key)
+            for word in list_words(value)}
+
+
 #: The order presets apply in; a later kind's value replaces an earlier one's, an empty value takes it back.
 KINDS = ("stack", "browser", "format", "governance", "stub", "integration", "unit", "mutation")
 #: Folders no detection looks into: build output, dependencies, tool state. Bounded in depth as well, so a detection
@@ -49,6 +94,7 @@ DEPTH = 4
 LOCATIONS = {"product": "product/overview.md", "tech": "product/tech.md", "domain": "product/domain.md"}
 #: Which check or stage a profile key switches on — what `--check` says beside a proposed line.
 SWITCHES = {
+    "required": "the gates refuse a change that breaks one of these — an empty test level counts as green until its first test",
     "knowledge": "every stage cites that catalog instead of recalling",
     "knowledge.read": "a stage reads these catalog nodes once before it writes code",
     "compile": "the test, build and tidy gates compile the tests",
@@ -57,10 +103,14 @@ SWITCHES = {
     "filterFlag": "single tests are selected by it",
     "filterFormat": "single tests are selected by it",
     "architecture": "the build, tidy and document gates run it",
+    "lint": "the build and tidy gates run it beside the architecture suite",
     "format": "the build and tidy gates run it",
-    "formatFix": "the test, build and tidy stages correct formatting with it",
+    "formatFix": "the gates of the test, build and tidy stages run it before their checks",
     "browser": "the plan takes browser tests for a page",
     "guarded": "a stage changes these only where its plan announces it; the acceptance shows the diff",
+    "experimentalRules": "the plan skeleton names the bare types the rule suite refuses, and the plan gate holds them",
+    "ruleSets": "a rule a check of the suite holds is left out of the review where the selection runs it",
+    "rulesOff": "a rule a check of the suite holds is left out of the review where the selection runs it",
     "mutation": "after the judge, the story's tests are measured by the mutants they kill — informational",
 }
 #: What decides whether a gate is green, beside the profile itself — proposed as `guarded:`. The commit hook's
@@ -77,6 +127,8 @@ SUITE_DEPTH = 12
 #: Files that make a browser surface: templates, stylesheets, component files.
 SURFACE = ("**/*.css **/*.scss **/*.sass **/*.less **/*.html **/*.pug **/*.jade **/*.cshtml **/*.razor **/*.jsx "
            "**/*.tsx **/*.vue **/*.svelte **/*.erb **/*.twig **/*.hbs **/*.njk **/*.jinja **/*.j2")
+#: The files of a skill the project writes itself — outside the tools' skill folders, which the walk leaves out.
+SKILL_SOURCES = "**/SKILL.md"
 
 
 class PresetError(Exception):
@@ -95,21 +147,27 @@ def conventions_file() -> str:
 class Detection:
     """One detection over the project in the working directory, with the presets in <directory>."""
 
-    def __init__(self, directory: str, python: str, conventions: str, skills: typing.Iterable[str]) -> None:
+    def __init__(self, directory: str, python: str, conventions: str, skills: typing.Iterable[str],
+                 rule_skills: typing.Iterable[str] = ()) -> None:
         self.directory = directory
         #: A project uv manages runs its own interpreter, with its own dependencies: the project's tools (pytest, the
         #: rule suite, the type checker) are installed there, not beside the pipeline's Python.
         self.python = "uv run python" if os.path.isfile("uv.lock") else python
         self.conventions = conventions
         self.skills = set(skills)
+        #: Those of <skills> that declare rule ids — a rule set wherever a stage that writes the change carries it.
+        self.rule_skills = set(rule_skills)
+        #: Whether this detection writes a first profile — a new project's, which names the frontend craft in build
+        #: before it has a page to detect.
+        self.first = False
         self.tree: typing.Optional[typing.List[str]] = None
 
     def files(self) -> typing.List[str]:
         found: typing.List[str] = []
         for root, dirs, names in os.walk("."):
-            depth = 0 if root == "." else root.count(os.sep)
+            depth = 0 if root == "." else posix(root).count("/")
             dirs[:] = sorted(d for d in dirs if d not in PRUNED and depth < DEPTH)
-            rel = "" if root == "." else root[2:].replace(os.sep, "/") + "/"
+            rel = "" if root == "." else posix(root[2:]) + "/"
             found += [rel + name for name in sorted(names)]
         return found
 
@@ -146,9 +204,9 @@ class Detection:
             if os.path.isfile(name) and section.search(read(name, "ignore")):
                 found.append(name)
         for root, dirs, names in os.walk("."):
-            depth = 0 if root == "." else root.count(os.sep)
+            depth = 0 if root == "." else posix(root).count("/")
             dirs[:] = sorted(d for d in dirs if d not in PRUNED and depth < SUITE_DEPTH)
-            rel = "" if root == "." else root[2:].replace(os.sep, "/") + "/"
+            rel = "" if root == "." else posix(root[2:]) + "/"
             for name in sorted(names):
                 if not name.endswith(SUITE_SOURCES):
                     continue
@@ -159,6 +217,12 @@ class Detection:
                 except OSError:
                     pass
         return " ".join(dict.fromkeys(found))
+
+    @staticmethod
+    def installed_rule_skills() -> typing.List[str]:
+        """Every skill in the project's skill folders — every tool's — that declares rule ids (`{#<skill>/<slug>}`):
+        published or the project's own alike, in the order of the folders, once each."""
+        return list(dict.fromkeys(name for folder in SKILL_FOLDERS for name in folder_rules(folder)))
 
     def frontend_default(self, values: Values) -> bool:
         """Whether the frontend craft is the project's: it has a browser surface — a browser runner or the files of a
@@ -222,14 +286,14 @@ class Detection:
                 said = next((s for s in stated if re.search(pattern, s, re.I)), "")
                 if said:
                     values[key] = said
-        # What depends on the installed method skills: a carrier line only for a skill that is there.
-        needed = {"-": True, "governance": governance, "frontend": self.frontend_default(values)}
+        # What depends on the installed method skills: a carrier line only for a skill that is there; a key lists
+        # every skill selected for it. The rule sets follow from these lines — no list of them is written.
+        needed = {"-": True, "governance": governance, "frontend": self.first or self.frontend_default(values),
+                  "browser": values.get("browser", "none") not in ("", "none"),
+                  "skills": bool(self.matches(SKILL_SOURCES))}
         for key, skill, needs in CARRIERS:
             if skill in self.skills and needed.get(needs, False):
-                values[key] = skill
-                # the three built-in perspectives always run; `reviews:` lists only those added to them
-                if key.startswith("review.") and key not in ("review.ddd", "review.hexagonal", "review.clean-code"):
-                    values["reviews"] = ", ".join(filter(None, [values.get("reviews", ""), key[len("review."):]]))
+                values[key] = ", ".join(list_words(values.get(key, "")) + [skill])
         # What a stage reads once before it writes code, from the method's conventions file (its API node) — the file
         # is the source, the profile the factory's view of it; the runner reads only the profile.
         if values.get("knowledge") and conventions and os.path.isfile(conventions):
@@ -251,8 +315,7 @@ class Detection:
 
 
 def read(path: str, errors: str = "strict") -> str:
-    with open(path, encoding="utf-8", errors=errors) as handle:
-        return handle.read()
+    return read_utf8(path, errors=errors)
 
 
 def glob_re(pattern: str) -> typing.Pattern[str]:
@@ -316,12 +379,10 @@ def switch(key: str) -> str:
         key = "test"
     if key.startswith("covers."):
         return f"says which tests `{key[len('covers.'):]}:` runs"
+    if key.startswith("refusedTypes."):
+        return f"the plan skeleton names the bare type `{key[len('refusedTypes.'):]}` refuses, and the plan gate holds it"
     if key.startswith("carrier."):
         return f"the {key[len('carrier.'):]} role is carried by that skill"
-    if key.startswith("review."):
-        return f"the judge's {key[len('review.'):]} perspective is carried by that skill"
-    if key == "reviews":
-        return "the judge covers these perspectives as well"
     if key in LOCATIONS:
         return "the stages read it there"
     return SWITCHES.get(key, "")
@@ -337,8 +398,28 @@ def run(detection: Detection, mode: str, rest: typing.Sequence[str]) -> int:
         return 1
 
 
+def required_of(values: Values) -> str:
+    """What a project's gates require from the start, from what detection found: the build, every test level, the
+    architecture suite, the linters and the format check. A browser suite stays out — it may need a system someone starts; `setup
+    --check` proposes it where the suite starts the application itself. A level with no test yet does not make the
+    gates red (the suite run tells an empty level from a broken one), so nothing is left out for a new project and
+    written back after its first story."""
+    browser = values.get("browser", "none") not in ("", "none")
+    keys = [k for k in ("compile", "test") if values.get(k)]
+    keys += sorted(k for k in values if k.startswith("test.") and values[k])
+    if values.get("e2eTest") and not browser and values["e2eTest"] not in (values.get("test"),):
+        keys.append("e2eTest")
+    keys += [k for k in ("architecture", "lint", "format") if values.get(k)]
+    return " ".join(keys)
+
+
 def modes(detection: Detection, mode: str, rest: typing.List[str]) -> int:
+    detection.first = mode == "new"
     values, applied, governance = detection.detect()
+    if applied and values.get("test"):
+        required = required_of(values)
+        if required:
+            values["required"] = required
     if mode == "detect":
         for key, value in values.items():
             print(f"{key}\t{value}")
@@ -349,7 +430,7 @@ def modes(detection: Detection, mode: str, rest: typing.List[str]) -> int:
     if mode == "new":
         return new_profile(values, applied, rest[0], rest[1])
     if mode == "check":
-        return check_profile(values, applied, rest)
+        return check_profile(values, applied, rest, detection)
     if mode == "write":
         return write_profile(values, rest[0], rest[1] if len(rest) > 1 else "")
     raise PresetError(f"factory: unknown presets mode {mode}")
@@ -376,25 +457,78 @@ def new_profile(values: Values, applied: typing.List[str], template: str, target
             out.append(f"{key}: {value}")
         else:
             out[slot] = f"{key}: {value}"
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(out) + "\n")
+    write_utf8(target, "\n".join(out) + "\n")
     print(f"factory: wrote {target} from {', '.join(applied) or 'no preset (nothing detected)'} — check the")
-    print("factory:   commands, then add knowledge:, carrier.<role>: and review.<perspective>: where the project has them")
+    print("factory:   commands, then add knowledge: and carrier.<role>: where the project has them")
     return 0
 
 
-def check_profile(values: Values, applied: typing.List[str], rest: typing.List[str]) -> int:
+def uncarried_rule_skills(profile: Values, values: Values, installed: typing.Sequence[str],
+                          rule_skills: typing.Collection[str]) -> typing.List[str]:
+    """The skills with rule ids no carrier key of <profile> names: those detection selects for this project (<values>'
+    carrier keys), then every other one installed in the project's skill folders (<installed>) — once each, in that
+    order. One a key the profile lacks altogether would carry is left to that key: `setup --write` adds it. A skill in
+    `NO_CARRIER` is never one."""
+    have = carried_by(profile)
+    adding = {word.rsplit(":", 1)[-1] for key, value in values.items() if CARRIER_KEY.match(key) and key not in profile
+              for word in list_words(value)}
+    selected = [word.rsplit(":", 1)[-1] for key, value in values.items() if CARRIER_KEY.match(key)
+                for word in list_words(value)]
+    candidates = [name for name in selected if name in rule_skills or name in installed] + list(installed)
+    return [name for name in dict.fromkeys(candidates)
+            if name not in have and name not in adding and name not in NO_CARRIER]
+
+
+def carrier_proposals(profile: Values, skills: typing.Sequence[str]) -> typing.List[str]:
+    """The carrier lines that carry <skills> where each belongs (`carrier_keys_of`), the profile's skills under the key
+    kept first — one line per key, in the order the keys first come up."""
+    lines: typing.Dict[str, typing.List[str]] = {}
+    for skill in skills:
+        for key in carrier_keys_of(skill):
+            lines.setdefault(key, list_words(profile.get(key, ""))).append(skill)
+    return [f"{key}: {', '.join(words)}" for key, words in lines.items()]
+
+
+def said_uncarried(uncarried: typing.Sequence[str], optional: typing.Collection[str]) -> str:
+    """<uncarried> as one sentence's subject and verb: each one setup would not select for this project marked so."""
+    listed = ", ".join(f"`{name}`" + (" (not selected for this project)" if name in optional else "")
+                       for name in uncarried)
+    return listed + (" declares rule ids and no stage carries it" if len(uncarried) == 1
+                     else " declare rule ids and no stage carries them")
+
+
+def check_profile(values: Values, applied: typing.List[str], rest: typing.List[str],
+                  detection: typing.Optional[Detection] = None) -> int:
     profile = active(rest[0])
     missing, differing = proposals(values, profile)
+    # A carrier key lists skills, and the list is the person's: it differs only where it leaves out a skill that no
+    # other carrier key names either and that declares no rule ids — a skill with rule ids nobody carries is proposed
+    # below, as the line to paste, and never written.
+    rule_skills = set(detection.rule_skills) | set(detection.installed_rule_skills()) if detection else set()
+    carried = carried_by(profile)
+    differing = [entry for entry in differing if not CARRIER_KEY.match(entry[0])
+                 or any(word.rsplit(":", 1)[-1] not in carried and word.rsplit(":", 1)[-1] not in rule_skills
+                        for word in list_words(entry[2]))]
+    installed = detection.installed_rule_skills() if detection else []
+    uncarried = uncarried_rule_skills(profile, values, installed, rule_skills)
+    selected = {word.rsplit(":", 1)[-1] for key, value in values.items() if CARRIER_KEY.match(key)
+                for word in list_words(value)}
+    optional = [name for name in uncarried if name not in selected]
+    carrying = carrier_proposals(profile, uncarried)
     # Every scenario but a story's happy path runs at the integration level (contract 9), so a profile without one
     # stops the first plan. Nothing detects a decision, so it is named until it is taken.
-    no_level = not any(k.startswith("test.") for k in list(profile) + list(values)) and "integration" not in profile
+    no_level = not any(k.startswith("test.") for k in list(profile) + list(values)) and "integration" not in profile \
+        and "integration" not in values
     # A browser suite outside `required:` never runs whole at a gate: each story runs its own tests, so a test that
     # depends on another's data or on the order passes every gate and fails the first full run.
     browser = str(profile.get("e2eTest", "")).strip()
     required = profile.get("required", "").split()
     browser_out = bool(browser) and browser != "none" and bool(required) and "e2eTest" not in required
+    # A key an earlier contract read is named until the line goes: the gate would read past it without a word.
+    retired = [(key, why) for key in sorted(profile) if (why := retired_profile_key(key)) is not None]
     if rest[1:] == ["brief"]:
+        for key, why in retired:
+            print(f"factory: profile — `{key}:` is read no more: {why}")
         if missing:
             print(f"factory: profile — detection finds {', '.join(k for k, _ in missing)} the profile does not declare "
                   "(factory.sh setup --check)")
@@ -404,6 +538,9 @@ def check_profile(values: Values, applied: typing.List[str], rest: typing.List[s
         if browser_out:
             print("factory: profile — the browser suite (e2eTest) is not in `required:`, so no gate runs it whole "
                   "(factory.sh setup --check)")
+        if uncarried:
+            print(f"factory: profile — {said_uncarried(uncarried, optional)} — add "
+                  f"{' and '.join(f'`{line}`' for line in carrying)}? (factory.sh setup --check)")
         return 0
     # The same view as the status: a table, marks, and what to do in an agent and in a shell.
     colour = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
@@ -440,7 +577,17 @@ def check_profile(values: Values, applied: typing.List[str], rest: typing.List[s
         print(f"        {label('to add it')}   `required: {' '.join(required + ['e2eTest'])}` — where the suite starts "
               "the application itself;")
         print(f"        {label('')}   one that needs a system started by hand stays out and runs in CI\n")
-    if not missing and not differing:
+    if uncarried:
+        print("    " + paint("? rule sets", "33") + f"   {said_uncarried(uncarried, optional)} — add?")
+        print(f"        {label('why')}   a skill with rule ids is a rule set where a stage that writes the change "
+              "(plan, test, build, tidy) carries it: that stage loads it, the review checks against it and its ids "
+              "anchor a finding")
+        for i, line in enumerate(carrying):
+            print(f"        {label('to carry it' if i == 0 else '')}   `{line}`")
+        print(f"        {label('')}   your decision; setup never writes it\n")
+    for key, why in retired:
+        print("    " + paint(f"× {key}", "33") + f"   read no more — {why}\n")
+    if not missing and not differing and not uncarried:
         print("    The profile declares everything detection finds.\n")
     print("─" * 72)
     if missing:
@@ -452,6 +599,13 @@ def check_profile(values: Values, applied: typing.List[str], rest: typing.List[s
     if no_level:
         print(f"  {paint('Next', '1')}   decide the integration level.")
         print(f"         {paint('agent'.ljust(10), '2')}   {paint('/factory-setup', '36')}")
+        print()
+        return 0
+    if uncarried:
+        print(f"  {paint('Next', '1')}   decide whether {', '.join(uncarried)} "
+              f"{'is a rule set' if len(uncarried) == 1 else 'are rule sets'} of this project — name "
+              f"{'it' if len(uncarried) == 1 else 'them'} in the carrier line by hand, or leave "
+              f"{'it' if len(uncarried) == 1 else 'them'} out.")
         print()
         return 0
     print(f"  {paint('Next', '1')}   Nothing to add." + (" The notes are yours to keep." if differing else ""))
@@ -480,8 +634,7 @@ def write_profile(values: Values, path: str, replace: str) -> int:
             lines[slot] = f"{key}: {value}"
         changed.append(key)
     if changed:
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write("\n".join(lines) + "\n")
+        write_utf8(path, "\n".join(lines) + "\n")
         print(f"factory: {path} — wrote {', '.join(changed)}; every other line is as it was")
     else:
         print(f"factory: {path} already declares everything detection finds — nothing written")

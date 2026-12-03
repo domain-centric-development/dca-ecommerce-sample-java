@@ -30,8 +30,10 @@ from ....domain.model.jump import RuleId, Target
 from ....domain.model.stage import StageName, StoryKind
 from ....domain.model.verdict import CheckName
 from ....domain.model.workflow_rule import (
-    Outcome, OutcomeState, ProcessName, Restart, RuleOrder, RulePart, RuleText, WorkflowRule, Written)
+    Outcome, OutcomeState, ProcessName, Restart, RuleAnswers, RuleOrder, RulePart, RuleText, WorkflowRule, Written)
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_front_matter
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import relative
 from ....application.shared.workflow_rule_repository import WorkflowRuleRepository
 
 #: The rules beside the package: `scripts/workflow/rules` in the plugin, `.agents/factory/workflow/rules` installed.
@@ -99,8 +101,7 @@ class RuleFiles(WorkflowRuleRepository):
     def save(self, aggregate: WorkflowRule) -> WorkflowRule:
         path = self.path_of(aggregate.id)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as out:
-            out.write(self.text(aggregate))
+        write_utf8(path, self.text(aggregate))
         return self._read(path)
 
     def delete_by_id(self, aggregate_id: RuleId) -> None:
@@ -128,13 +129,15 @@ class RuleFiles(WorkflowRuleRepository):
         if str(front.get("part") or "") == RulePart.TOLD.value:
             section, see, order = front.get("section"), front.get("see"), str(front.get("order") or "")
             why = str(front.get("why") or "").strip()
+            origin = str(front.get("origin") or "").strip()
             return WorkflowRule.restore(
                 rule_id, RulePart.TOLD, RuleText(""), RuleText(why), (), (),
                 [StageName(s) for s in listed(front.get("stages"))], [StoryKind(k) for k in listed(front.get("kinds"))],
                 RuleText(str(retired)) if retired else None, self._written(path), RuleText(told_of(body, rule_id)),
                 RuleText(str(section)) if section else None, Written(str(see)) if see else None,
                 RuleOrder(int(order)) if order.isdigit() else None,
-                processes=[ProcessName(p) for p in listed(front.get("processes"))], disabled=disabled)
+                processes=[ProcessName(p) for p in listed(front.get("processes"))], disabled=disabled,
+                origin=RuleText(origin) if origin else None, answers=answers_of(front))
         return WorkflowRule.restore(
             rule_id, RulePart(str(front.get("part") or "decision")), RuleText(paragraph(body, WHEN)),
             RuleText(paragraph(body, WHY)), outcomes, [CheckName(n) for n in listed(front.get("reports"))],
@@ -144,7 +147,7 @@ class RuleFiles(WorkflowRuleRepository):
             disabled=disabled)
 
     def _written(self, path: str) -> Written:
-        return Written(os.path.relpath(path, os.path.dirname(os.path.dirname(self._folder))).replace(os.sep, "/"))
+        return Written(relative(path, os.path.dirname(os.path.dirname(self._folder))))
 
     @staticmethod
     def text(rule: WorkflowRule) -> str:
@@ -172,6 +175,20 @@ class RuleFiles(WorkflowRuleRepository):
         lines += disabled_lines(rule)
         lines += ["---", "", f"# {rule.id.value}", "", f"{WHEN}{rule.when.value}", "", f"{WHY}{rule.why.value}", ""]
         return "\n".join(lines)
+
+
+#: The front-matter keys of what holds a told rule, and of the judge's finding class it answers — read together,
+#: written together.
+ANSWERS = ("finding", "held_by", "since")
+
+
+def answers_of(front: typing.Mapping[str, typing.Any]) -> typing.Optional[RuleAnswers]:
+    """`finding:`, `held_by:`, `since:` as written — None where the rule names none of them; one missing is read
+    empty and left for the rulebook's check to name. `held_by:` is one line, its rule ids comma-separated."""
+    said = {key: str(front.get(key) or "").strip() for key in ANSWERS}
+    if not any(said.values()):
+        return None
+    return RuleAnswers(RuleText(said["finding"]), RuleText(said["held_by"]), RuleText(said["since"]))
 
 
 def disabled_of(path: str, front: typing.Mapping[str, typing.Any]) -> typing.Optional[RuleText]:
@@ -208,6 +225,11 @@ def told_text(rule: WorkflowRule) -> str:
     lines = ["---", f"id: {rule.id.value}", f"part: {rule.part.value}"]
     if rule.why.value:
         lines.append(f"why: {written_value(rule.why.value)}")
+    if rule.origin is not None:
+        lines.append(f"origin: {written_value(rule.origin.value)}")
+    if rule.answers is not None:
+        lines += [f"{key}: {written_value(value.value)}" for key, value in
+                  zip(ANSWERS, (rule.answers.finding, rule.answers.held_by, rule.answers.since)) if value.value]
     for key, values in (("stages", [s.value for s in rule.stages]), ("kinds", [k.value for k in rule.kinds]),
                         ("processes", [p.value for p in rule.processes])):
         if values:

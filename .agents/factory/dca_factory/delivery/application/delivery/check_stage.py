@@ -6,12 +6,13 @@ from __future__ import annotations
 import typing
 
 from ...domain.model.jump import Jump
-from ...domain.model.stage import ALL_KINDS, Stage, StoryKind, Trait
-from ...domain.model.verdict import FindingState, Findings
+from ...domain.model.profile_facts import ContractNumber
+from ...domain.model.stage import ALL_KINDS, Stage, StageName, StoryKind, Trait
+from ...domain.model.verdict import CheckName, FindingState, Findings, StopKind
 from ...domain.model.workflow import Workflow
 from ...domain.model.workflow_rule import OutcomeState, RulePart
 from .pipeline_rules import bind, Bound, DECIDED, restage, rule_of
-from .pipeline_workflow import loaded, on_load, workflow
+from ..shared.pipeline_workflow import loaded, on_load, workflow
 
 Entry = typing.Tuple[str, str, str]
 Run = typing.Any
@@ -31,6 +32,10 @@ class Verdict:
         #: the mapped tests a refused test check names, each once — what the journal keeps of a refusal beside its
         #: checks, so a repeated refusal is told from another after the reports are pruned
         self.failing_tests: typing.List[str] = []
+        #: the refusals that are a person's question, (check, said) — the stop's kind is read from them (`stop`)
+        self.asking: typing.List[typing.Tuple[str, str]] = []
+        #: the files the profile's formatter changed before the checks (`format_first`) — journaled with the gate
+        self.formatted: typing.List[str] = []
         self.closed = False
 
     def ok(self, check: str, message: str) -> None:
@@ -54,6 +59,8 @@ class Verdict:
         """A domain check's findings, as the gate reports them."""
         for finding in findings:
             self.entries.append((finding.state.value, finding.check.value, finding.said.value))
+            if finding.stop is StopKind.QUESTION and finding.state is FindingState.FAIL:
+                self.asking.append((finding.check.value, finding.said.value))
 
     @property
     def waiting(self) -> bool:
@@ -63,11 +70,27 @@ class Verdict:
     def failed(self) -> bool:
         return any(state == FindingState.FAIL.value for state, _, _ in self.entries)
 
+    def refused_checks(self) -> typing.List[str]:
+        """The checks that refused the work — a refusal that is only a person's question left out."""
+        return sorted({check for state, check, said in self.entries
+                       if state == FindingState.FAIL.value and (check, said) not in self.asking})
+
+    @property
+    def stop(self) -> typing.Optional[StopKind]:
+        """Why this verdict stops the story: a question when every refusal is a person's question, else a refusal;
+        None when nothing failed."""
+        if not self.failed:
+            return None
+        return StopKind.REFUSAL if self.refused_checks() else StopKind.QUESTION
+
 
 class StageRun:
     """What one gate run over a story knows — its stage, the story, the evidence, the verdict —; the registered
     checks read it and leave their findings in `result` (and the mapping and the located tests for the checks after
     them)."""
+
+    #: the contract the gate holds the story to, set by the contract check
+    contract: ContractNumber
 
     def __init__(self, **fields: typing.Any) -> None:
         self.mapping: typing.Dict[str, typing.List[str]] = {}
@@ -93,6 +116,8 @@ class Check(typing.NamedTuple):
     rules: typing.Tuple[Bound, ...]
     #: what it said about its stages where it registered
     select: Stages = None
+    #: it judges the stage's own hand-over — its output: a gate before the stage, over its inputs, does not run it
+    judges_output: bool = False
 
 
 #: The checks a gate run holds a story to, in this order: every check that needs no process first, and a refusal among
@@ -102,9 +127,9 @@ CHECKS: typing.List[Check] = []
 
 #: The order the checks run in, whichever module registers them: the story and the profile first, then what the
 #: stage left, the tests last.
-ORDER = ("story", "contract", "status", "epic", "outcome", "rounds", "suites", "decisions", "minor-question", "plan", "adapter-shape", "guarded", "plan-adopts", "document",
-         "pipeline", "owned", "brief", "adopt", "integrate", "plan-kept", "tests-mapped", "files-listed", "test-design", "spec-delta",
-         "spec-tests", "tests-committed", "tests-real", "tests-planned", "tests-assert-then", "plan-files", "invariants-cover", "size", "red-proof", "tests", "invariant-breaks",
+ORDER = ("story", "contract", "status", "epic", "depends-on", "outcome", "story-words", "story-review", "rounds", "suites", "decisions", "minor-question", "plan", "adapter-shape", "plan-facts", "guarded", "plan-adopts", "document",
+         "pipeline", "owned", "brief", "hand-over", "adopt", "integrate", "plan-kept", "tests-mapped", "files-listed", "invariants", "test-design", "spec-delta",
+         "spec-tests", "spec-shape", "tests-committed", "tests-real", "tests-planned", "tests-assert-then", "plan-files", "round-scope", "fix-cause", "invariants-cover", "size", "red-proof", "tests", "test-titles", "invariant-breaks",
          "red-reproof", "commands")
 
 #: What a passing gate does, per stage — the writes a verdict makes.
@@ -145,11 +170,13 @@ def placed(entry: Check, workflow: Workflow) -> Check:
 
 def check(name: str, stages: Stages = None, needs_process: bool = False,
           unrun: typing.Optional[typing.Callable[[Run], typing.List[str]]] = None,
-          kinds: typing.FrozenSet[StoryKind] = ALL_KINDS, *, rule: Rules) -> typing.Callable[[CheckRun], CheckRun]:
+          kinds: typing.FrozenSet[StoryKind] = ALL_KINDS, *, rule: Rules,
+          judges_output: bool = False) -> typing.Callable[[CheckRun], CheckRun]:
     """Register a check against the workflow's stages: `stages` names rows (None — every gated stage) or is a
     predicate over a row, placed once the workflow is loaded; `kinds` the story kinds it holds; `rule` what it holds
-    the story to — one rule, or one per name it reports under, by id. A check without a rule is no check: the rulebook
-    could not show it."""
+    the story to — one rule, or one per name it reports under, by id; `judges_output` where it judges the stage's own
+    hand-over, which a gate before the stage does not read. A check without a rule is no check: the rulebook could not
+    show it."""
     if name not in ORDER:
         raise ValueError(f"check {name}: not in the checks' order")
 
@@ -159,7 +186,7 @@ def check(name: str, stages: Stages = None, needs_process: bool = False,
 
     def register(function: CheckRun) -> CheckRun:
         entry = Check(name, function, (), needs_process, unrun or (lambda run: [name]), kinds,
-                      bind(rules, RulePart.CHECK, function, (), kinds), stages)
+                      bind(rules, RulePart.CHECK, function, (), kinds), stages, judges_output)
         CHECKS.append(placed(entry, workflow()) if loaded() else entry)
         CHECKS.sort(key=lambda c: ORDER.index(c.name))
         return function
@@ -183,12 +210,15 @@ on_load(place)
 
 def run_checks(run: Run) -> None:
     """The stage's checks over the run: those that start no process first; a refusal among them leaves the others
-    unrun and named."""
+    unrun and named. A gate before its stage runs none that judges the stage's own hand-over: that is the stage's
+    output, whatever an earlier pass left of it."""
     kind = StoryKind(run.kind)
-    chosen = [c for c in CHECKS if run.stage.name in c.stages and kind in c.kinds]
+    chosen = [c for c in CHECKS if run.stage.name in c.stages and kind in c.kinds
+              and not (c.judges_output and before(run))]
     for entry in (c for c in chosen if switched_off(c)):
         run.result.skip(entry.name, f"not run — {', '.join(b.rule for b in entry.rules)} disabled (state: disabled)")
     chosen = [c for c in chosen if not switched_off(c)]
+    format_first(run)
     for entry in (c for c in chosen if not c.needs_process):
         entry.run(run)
     process = [c for c in chosen if c.needs_process]
@@ -200,6 +230,30 @@ def run_checks(run: Run) -> None:
         return
     for entry in process:
         entry.run(run)
+
+
+#: What the formatter's run reports under: the format check's name, as a note.
+FORMAT = CheckName("format")
+
+
+def format_first(run: Run) -> None:
+    """Formatting is done, never told: the gate after a stage that changes the project's files (it lists them) runs
+    the profile's `formatFix:` before any check, so the red proof, the file list and the format check all judge the
+    formatted tree — in the runner's process and in a stage's own call of its gate alike. The files it changed are
+    the factory's change, journaled with the gate (`formatted=`). A project without `formatFix:` is judged as its
+    stage left it; a gate before its stage formats nothing."""
+    command = str(run.profile.get("formatFix") or "").strip()
+    stage = workflow().stage(StageName(run.stage.name))
+    if not command or before(run) or stage is None or Trait.LISTS not in stage.traits:
+        return
+    fixed = run.runs_port.format_fix(command)
+    run.result.formatted = [place.value for place in fixed.files]
+    run.result.take((fixed.finding(FORMAT),))
+
+
+def before(run: Run) -> bool:
+    """Whether the run is the gate before its stage (`--before`) — over the stage's inputs alone."""
+    return bool(getattr(run.args, "before", False))
 
 
 def switched_off(entry: Check) -> bool:

@@ -11,7 +11,8 @@ from .epic import EpicId
 from .moment import Moment
 from .person import Person
 from .stage import StoryKind
-from .story_words import Count, ContextName, Detail, EventName, RowId, ScenarioClauses, ScenarioKey, StatusWord
+from .story_words import (Count, ContextName, Detail, EventName, RowId, ScenarioClauses, ScenarioKey, ScenarioTitle,
+                          StatusWord)
 
 
 class StoryId(Id):
@@ -195,6 +196,15 @@ class NotReleased(DomainException):
         self.story = story
 
 
+class NotApproved(DomainException):
+    """Only a released story goes back to draft: a draft is one, a delivered story is taken back by a correction."""
+
+    def __init__(self, story: StoryId, status: StoryStatus) -> None:
+        super().__init__(f"{story.value} is {status.value or 'without a status'} — only a released story goes back to "
+                         f"draft")
+        self.story = story
+
+
 class NothingToProve(DomainException):
     """A story the gate delivered, its pass on record, is proven already."""
 
@@ -234,6 +244,18 @@ class StoryContent(Value):
     feature: Detail = Detail("")
     #: where its text came from — None for a `source:` that names none of the known places
     source: typing.Optional[StorySource] = StorySource.PERSON
+    #: the class of findings a task cleans, as its `cleans:` names it — "" where it names none
+    cleans: Detail = Detail("")
+    #: each scenario's title, in the order the criteria stand
+    titles: typing.Tuple[ScenarioTitle, ...] = ()
+
+    def title_of(self, key: ScenarioKey) -> typing.Optional[Detail]:
+        """The title of the scenario <key> — None for a key that is no scenario of the story (a rule's test)."""
+        return next((t.title for t in self.titles if t.key == key), None)
+
+
+#: The target of a finding class that lies in the tests.
+CLEANS_TESTS = Detail("test")
 
 
 class StoryReleased(DomainEvent):
@@ -259,12 +281,28 @@ class StoryReopened(DomainEvent):
     at: Moment
 
 
+class StoryBackToDraft(DomainEvent):
+    """A released story whose review its readers read again left a question for a person: a draft again, until a
+    person releases it anew — the release was given on a text its questions no longer settle."""
+
+    story: StoryId
+    why: Detail
+    at: Moment
+
+
 class StoryAdoptedForProof(DomainEvent):
     """A claimed delivery was handed to the adopt path, to be proven by the existing tests."""
 
     story: StoryId
     #: the claim the story was delivered under, replaced by the proof
     claimed_by: DeliveredBy
+    at: Moment
+
+
+class StoryAdopted(DomainEvent):
+    """A person said the story describes behaviour the project already has: the adopt path proves it."""
+
+    story: StoryId
     at: Moment
 
 
@@ -317,6 +355,23 @@ class StoryDeliveredByGate(DomainEvent):
     at: Moment
 
 
+class StorySuperseded(DomainEvent):
+    """A person took a story out of the backlog: it runs no more, another story — where named — carries its intent."""
+
+    story: StoryId
+    replacement: typing.Optional[StoryId]
+    at: Moment
+
+
+class DeliveredNotSuperseded(DomainException):
+    """A delivered story's change is undone by a new story, not by superseding it."""
+
+    def __init__(self, story: StoryId) -> None:
+        super().__init__(f"{story.value} is delivered — a delivered story's change is undone by a new story, not by "
+                         "superseding it")
+        self.story = story
+
+
 class Story(AggregateRoot[StoryId]):
     """One story: its status, its epic, the assumptions it carries, its delivery, and what it says (`content`: its
     criteria, what it depends on and publishes — read-only, what the gate checks). Released, a draft becomes approved
@@ -344,6 +399,8 @@ class Story(AggregateRoot[StoryId]):
         self._created: typing.Optional[Moment] = None
         #: the scenarios this story gave away in this life of the aggregate
         self._split_off: typing.Tuple[ScenarioKey, ...] = ()
+        #: the story that carries its intent, where a person superseded it in this life of the aggregate
+        self._superseded_by: typing.Optional[StoryId] = None
 
     @classmethod
     def restore(cls, story_id: StoryId, epic: EpicId, status: StoryStatus,
@@ -386,6 +443,12 @@ class Story(AggregateRoot[StoryId]):
         return {StoryStatus.APPROVED: ReleaseState.RELEASED, StoryStatus.ADOPTED: ReleaseState.ADOPTED,
                 StoryStatus.DELIVERED: ReleaseState.DELIVERED}.get(self._status, ReleaseState.UNRELEASED)
 
+    def cleans_tests(self) -> bool:
+        """Whether it is a task that cleans a class of findings in the tests (`cleans: <perspective>/test/…`): it may
+        move a test's helper into the test support and drop a duplicate test, every assertion kept."""
+        parts = self._content.cleans.value.split("/")
+        return self.kind is StoryKind.TASK and len(parts) == 4 and parts[1] == CLEANS_TESTS.value
+
     def happy_path(self) -> typing.Optional[ScenarioKey]:
         """The one scenario that shows the story's value — None unless exactly one is marked."""
         marked = self._content.happy_paths
@@ -426,6 +489,11 @@ class Story(AggregateRoot[StoryId]):
                                             f"{request.value}, {by.value}, {at.value})."))
         self.register_event(StoryReleased(self._id, by, at))
 
+    def ensure_delivered(self) -> None:
+        """Only a delivered story is taken back: one that is not raises before anything else is asked."""
+        if self._status is not StoryStatus.DELIVERED:
+            raise NotDelivered(self._id)
+
     def reopen(self, correction: CitedCorrection, at: Moment) -> None:
         """Taken back for the correction it cites: approved again, it runs from plan, and no longer says delivered."""
         if self._status is not StoryStatus.DELIVERED:
@@ -434,6 +502,15 @@ class Story(AggregateRoot[StoryId]):
         self._marked = True
         self._delivery = None
         self.register_event(StoryReopened(self._id, correction.record, at))
+
+    def back_to_draft(self, why: Detail, at: Moment) -> None:
+        """A released story whose readers, reading it again, left a question open: a draft again — the question is a
+        person's, and so is the release after it. Only an approved story goes back; any other raises."""
+        if self._status is not StoryStatus.APPROVED:
+            raise NotApproved(self._id, self._status)
+        self._status = StoryStatus.DRAFT
+        self._marked = True
+        self.register_event(StoryBackToDraft(self._id, why, at))
 
     def adopt_for_proof(self, gate_pass: GatePass, at: Moment) -> Delivery:
         """A claimed delivery handed to the adopt path: adopted, without its delivered lines — the claim they made is
@@ -448,6 +525,17 @@ class Story(AggregateRoot[StoryId]):
         self._delivery = None
         self.register_event(StoryAdoptedForProof(self._id, claim.by, at))
         return claim
+
+    def adopt(self, at: Moment) -> None:
+        """A story that is not delivered describes behaviour the project already has: adopted, the adopt path proves
+        it and builds nothing."""
+        if self._status is StoryStatus.DELIVERED:
+            raise AlreadyDelivered(self._id, self._delivery.by if self._delivery else BY_NOBODY_KNOWN)
+        if self._status is StoryStatus.SUPERSEDED:
+            raise NothingToDeliver(self._id)
+        self._status = StoryStatus.ADOPTED
+        self._marked = True
+        self.register_event(StoryAdopted(self._id, at))
 
     def take_answer(self, sentence: Detail, cites: Detail, at: Moment) -> bool:
         """An answer a stage applied, an answered line of the story — once per record it cites: False where the story
@@ -511,6 +599,19 @@ class Story(AggregateRoot[StoryId]):
                    f"them — the plan split them into the adopted story `{into.value}`"), PLAN_ADOPT))
         self.register_event(ScenariosSplitOff(self._id, into, tuple(scenarios), at))
         return split
+
+    @property
+    def superseded_by(self) -> typing.Optional[StoryId]:
+        return self._superseded_by
+
+    def supersede(self, replacement: typing.Optional[StoryId], at: Moment) -> None:
+        """Taken out of the backlog by a person: superseded, it runs no more; a delivered story is not superseded."""
+        if self._status is StoryStatus.DELIVERED:
+            raise DeliveredNotSuperseded(self._id)
+        self._status = StoryStatus.SUPERSEDED
+        self._marked = True
+        self._superseded_by = replacement
+        self.register_event(StorySuperseded(self._id, replacement, at))
 
     def deliver_by_hand(self, by: Person, at: Moment) -> Delivery:
         """A person built it: delivered, claimed by them — not proven. Returns the delivery."""

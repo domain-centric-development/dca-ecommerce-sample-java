@@ -8,47 +8,23 @@ import hmac
 import json
 import os
 import re
-import shutil
-import subprocess
 import typing
 from datetime import datetime, timezone
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, runs_top
 from ..git.checkout import Checkouts
 from ..git.repository import git
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
-from .test_reports import clock_marker, executed_tests, fill, normalise, report_state, reports_from_this_run, SENTINEL
+from .test_reports import executed_tests, this_runs_reports, timed_out_cases
 from ..files.owned_files import run_owned
 from ..files.delivery_files import SKIP_DIRS
+from .....sharedkernel.adapter.outgoing.platform.files import append_utf8, read_raw
+from .....sharedkernel.adapter.outgoing.platform.paths import at_or_below, posix, relative
+from .....sharedkernel.adapter.outgoing.platform.processes import PIPE, TimeoutExpired, shell_argv, start, stop_tree
+from ..files.change_sets import change_set
+from ..files.snapshots import take_tree
 
 #: The tools' own folders in a project: never part of what a recorded run is keyed by.
 TOOL_FOLDERS = ("/.claude/", "/.codex/", "/.opencode/")
-
-
-def posix_shell() -> typing.Optional[str]:
-    """On Windows, the bash that runs profile commands; None elsewhere (the system shell does).
-
-    Not `shutil.which("bash")`: on a stock Windows that is `System32\\bash.exe`, the WSL launcher,
-    which starts a Linux distribution or fails without one — either way not a shell over this
-    tree. Order: `FACTORY_BASH`; the bash of the Git installation that `git` on PATH belongs to
-    (Git Bash, the supported route); any other `bash.exe` on PATH outside System32.
-    """
-    if os.name != "nt":
-        return None
-    named = os.environ.get("FACTORY_BASH", "").strip()
-    if named:
-        return named
-    git = shutil.which("git")
-    if git:
-        install = os.path.dirname(os.path.dirname(os.path.realpath(git)))     # <Git>/cmd/git.exe
-        for relative in ("bin/bash.exe", "usr/bin/bash.exe", "../bin/bash.exe"):
-            candidate = os.path.normpath(os.path.join(install, relative))
-            if os.path.isfile(candidate):
-                return candidate
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = os.path.join(entry, "bash.exe")
-        if os.path.isfile(candidate) and "system32" not in candidate.lower():
-            return candidate
-    return None
 
 
 # Commands whose shell could not find their program, in the order they were met. A missing tool is the
@@ -69,33 +45,66 @@ def missing_tool(code: int, output: typing.Optional[str]) -> typing.Optional[str
     return (found.group(1) or found.group(2)) if found else "a program"
 
 
+#: The trees whose commands run under a time limit, by real path, with the limit in seconds — a break's scratch copy
+#: (`breaks.break_copy`): a test that hangs under its break must not hold the gate run until the stage's own limit.
+LIMITED_TREES: typing.Dict[str, int] = {}
+
+#: The trees whose last command ran past its limit and was stopped, with that limit.
+STOPPED_TREES: typing.Dict[str, int] = {}
+
+
+def tree_limit(cwd: str) -> typing.Optional[int]:
+    """The time limit of the limited tree <cwd> lies in, else None."""
+    real = os.path.realpath(cwd)
+    for tree, limit in LIMITED_TREES.items():
+        if at_or_below(real, tree):
+            return limit
+    return None
+
+
 def run(command: str, cwd: str) -> typing.Tuple[int, str]:
     """Run one profile command through a shell.
 
     The profile is written for a POSIX shell — `a && b`, `sh runner.sh`, quoting — and the runner
-    and the commit hook are bash, so on Windows the same commands go through Git's bash (see
-    `posix_shell`). Without one, `cmd.exe` gets them, and a profile that leans on POSIX syntax
-    fails there loudly rather than subtly.
+    and the commit hook are bash, so on Windows the same commands go through Git's bash (`shell_argv`). Without one, `cmd.exe` gets them, and a profile that leans on POSIX syntax
+    fails there loudly rather than subtly. In a limited tree the command and everything it started are
+    stopped at the limit: exit 124, and the tree is marked stopped.
     """
-    bash = posix_shell()
-    if bash:
-        completed = subprocess.run(
-            [bash, "-c", command], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
-    else:
-        completed = subprocess.run(
-            command, cwd=cwd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
-    output = completed.stdout + completed.stderr
-    tool = missing_tool(completed.returncode, output)
+    args, shell = shell_argv(command)
+    limit = tree_limit(cwd)
+    process = start(args, cwd, shell=shell, stdout=PIPE, stderr=PIPE, text=True, group=limit is not None)
+    try:
+        stdout, stderr = process.communicate(timeout=limit)
+        code = process.returncode
+    except TimeoutExpired:
+        stop_tree(process, at_once=True)
+        stdout, stderr = process.communicate()
+        STOPPED_TREES[os.path.realpath(cwd)] = limit or 0
+        code, stderr = 124, (stderr or "") + f"\nfactory: stopped after {limit}s, the limit of a break's run\n"
+    output = (stdout or "") + (stderr or "")
+    tool = missing_tool(code, output)
     if tool and (tool, command) not in MISSING_TOOLS:
         MISSING_TOOLS.append((tool, command))
-    return completed.returncode, output
+    return code, output
+
+
+def format_tree(command: str, cwd: str) -> typing.Tuple[int, str, typing.List[str]]:
+    """The profile's formatter run over the tree <cwd>: (exit code, output, the files it changed). The files are the
+    one change of the tree before the run to the tree after it (`change_sets.change_set`) — a file the formatter left
+    as it was is none; outside a repository none can be named."""
+    before = take_tree(cwd)
+    code, output = run(command, cwd)
+    after = take_tree(cwd)
+    change = change_set(cwd, before, after) if before and after else None
+    return code, output, [p.value for p in change.places()] if change is not None else []
 
 
 #: The runner's own record of the suite runs its gates made on one tree (WP-79 A3). Set by `main()` when
 #: `--record-suites` is on and the runner's key is in the environment; None in a stage's own gate run.
 SUITES_RECORD: typing.Optional[typing.Dict[str, typing.Any]] = None
+#: The version of what a recorded row says — how a run's reports are read into its executed tests. A row keyed by an
+#: older reading is never answered from: the run is made again and read as it is read today.
+SUITES_READER = 3
 
 
 def suites_tree_key(cwd: str, runs: str, checkouts: typing.Optional[Checkouts] = None) -> str:
@@ -103,8 +112,9 @@ def suites_tree_key(cwd: str, runs: str, checkouts: typing.Optional[Checkouts] =
     the tools' folders and the build outputs left out — plus HEAD where there is one. The gate report the
     runner copies into the evidence folder between two gates must not turn an unchanged tree into a new one, and a
     project before its `git init` has a tree as well. HEAD is read from the checkout's files where they say it — the
-    checkout the run's or the call's (`checkouts`, WP-202) — and asked of git where they do not."""
-    digest = hashlib.sha256()
+    checkout the run's or the call's (`checkouts`, WP-202) — and asked of git where they do not. The reading's version
+    (`SUITES_READER`) is part of the key: the record answers what the inputs and today's reader would say."""
+    digest = hashlib.sha256(f"reader={SUITES_READER}".encode("utf-8"))
     checkout = (checkouts or Checkouts()).at(cwd)
     head = checkout.head() if checkout is not None else None
     if head is None and checkout is not None:
@@ -116,12 +126,11 @@ def suites_tree_key(cwd: str, runs: str, checkouts: typing.Optional[Checkouts] =
         dirs[:] = sorted(d for d in dirs if d not in skipped and not d.startswith("."))
         for name in sorted(files):
             path = os.path.join(root, name)
-            rel = os.path.relpath(path, cwd).replace(os.sep, "/")
+            rel = relative(path, cwd)
             if run_owned(rel, runs) or any(folder in "/" + rel for folder in TOOL_FOLDERS):
                 continue
             try:
-                with open(path, "rb") as handle:
-                    digest.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(handle.read()).digest())
+                digest.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(read_raw(path)).digest())
             except OSError:
                 continue
     return digest.hexdigest()
@@ -134,21 +143,19 @@ def suites_signature(key: str, tree: str, invocation: str, code: typing.Any, ran
 
 def open_suites_record(cwd: str, runs: str, story_id: str, key: str,
                        checkouts: typing.Optional[Checkouts] = None) -> typing.Dict[str, typing.Any]:
-    """The rows of `.verify/suites.tsv` for this tree whose signature the runner's key confirms. A row
+    """The rows of `.verify/suites.tsv` whose signature the runner's key confirms, by the tree each was made on. A row
     written by anything else — a stage, a hand — carries no valid signature and is not read."""
     path = os.path.join(evidence_dir(runs, story_id), "suites.tsv")
-    tree = suites_tree_key(cwd, runs, checkouts)
-    rows: typing.Dict[str, typing.Tuple[str, int, typing.Any]] = {}
-    if tree and os.path.isfile(path):
+    rows: typing.Dict[typing.Tuple[str, str], typing.Tuple[str, int, typing.Any]] = {}
+    if os.path.isfile(path):
         for line in read_text(path).splitlines():
             parts = line.split("\t")
             if len(parts) != 6:
                 continue
             when, row_tree, invocation, code, ran_json, signature = parts
-            if row_tree == tree and hmac.compare_digest(
-                    signature, suites_signature(key, row_tree, invocation, code, ran_json)):
-                rows[invocation] = (when, int(code), json.loads(ran_json))
-    return {"path": path, "key": key, "tree": tree, "rows": rows, "cwd": os.path.realpath(cwd)}
+            if hmac.compare_digest(signature, suites_signature(key, row_tree, invocation, code, ran_json)):
+                rows[(row_tree, invocation)] = (when, int(code), json.loads(ran_json))
+    return {"path": path, "key": key, "runs": runs, "rows": rows, "checkouts": checkouts}
 
 
 def recorded_run(
@@ -156,35 +163,38 @@ def recorded_run(
     cwd: str,
     profile: typing.Any = None,
     with_reports: bool = False,
-) -> typing.Tuple[int, str, typing.Dict[typing.Tuple[str, str], str], str]:
-    """(code, output, ran, reused) — the invocation run now, or the runner's own record of it on this tree.
+) -> typing.Tuple[int, str, typing.Dict[typing.Tuple[str, str], str], str, typing.FrozenSet[typing.Tuple[str, str]]]:
+    """(code, output, ran, reused, timed out) — the invocation run now, or the runner's own record of it on this tree.
 
     Only a run that passed is recorded: a red run is run again, so a fix is seen by the run that judges
-    it. `ran` is what the reports of the run said was executed (empty when `with_reports` is off), and
-    `reused` is the suffix that tells the reader the verdict came from the record."""
+    it. `ran` is what the reports this run wrote said was executed (empty when `with_reports` is off) — the reports
+    there before it are set aside while it runs (`this_runs_reports`) —, `reused` is the suffix that tells the reader
+    the verdict came from the record, and `timed out` the failed cases whose own failure was a timeout."""
     record = SUITES_RECORD
-    if record and record.get("cwd") != os.path.realpath(cwd):
-        record = None                         # another tree — a break's scratch copy — has no record of its own
-    if record and record["tree"] and invocation in record["rows"]:
-        when, code, ran_rows = record["rows"][invocation]
+    # the key is the tree the invocation runs on, taken now: a break's scratch copy, or a tree a patch changed, is
+    # another tree with no row of its own
+    tree = suites_tree_key(cwd, record["runs"], record.get("checkouts")) if record else ""
+    if record and tree and (tree, invocation) in record["rows"]:
+        when, code, ran_rows = record["rows"][(tree, invocation)]
         return code, "", {(cls, method): outcome for cls, method, outcome in ran_rows}, \
-            f" (recorded at {when} for this tree)"
+            f" (recorded at {when} for this tree)", frozenset()
+    timed_out: typing.FrozenSet[typing.Tuple[str, str]] = frozenset()
     if with_reports:
-        before, marker = report_state(cwd, profile), clock_marker(cwd)
-        code, output = run(invocation, cwd)
-        ran = executed_tests(reports_from_this_run(before, report_state(cwd, profile), marker))
+        with this_runs_reports(cwd, profile or {}) as written:
+            code, output = run(invocation, cwd)
+            paths = written()
+            ran, timed_out = executed_tests(paths), timed_out_cases(paths)
     else:
         code, output = run(invocation, cwd)
         ran = {}
-    if record and record["tree"] and code == 0 and not any(outcome == "failed" for outcome in ran.values()):
+    if record and tree and code == 0 and not any(outcome == "failed" for outcome in ran.values()):
         when = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ran_json = json.dumps(sorted([cls, method, outcome] for (cls, method), outcome in ran.items()))
-        signature = suites_signature(record["key"], record["tree"], invocation, code, ran_json)
+        signature = suites_signature(record["key"], tree, invocation, code, ran_json)
         os.makedirs(os.path.dirname(record["path"]), exist_ok=True)
-        with open(record["path"], "a", encoding="utf-8") as handle:
-            handle.write("\t".join((when, record["tree"], invocation, str(code), ran_json, signature)) + "\n")
-        record["rows"][invocation] = (when, code, json.loads(ran_json))
-    return code, output, ran, ""
+        append_utf8(record["path"], "\t".join((when, tree, invocation, str(code), ran_json, signature)) + "\n")
+        record["rows"][(tree, invocation)] = (when, code, json.loads(ran_json))
+    return code, output, ran, "", timed_out
 
 
 #: Which declared command can run a given test. A mapped test may live in any test project or
@@ -214,7 +224,7 @@ def command_for(
     A command names where it runs: `dotnet test tests/Foo.HttpTests`, `./gradlew test-e2e`
     (source set `src/test-e2e/java`). Both forms are matched against the file's path segments.
     """
-    segments = [part for part in test_path.replace("\\", "/").split("/") if part]
+    segments = [part for part in posix(test_path).split("/") if part]
     joined = "/".join(segments)
     best = None
     for key in test_command_keys(profile):
@@ -244,32 +254,48 @@ def command_for(
     #
     #     covers.test: **                  this command runs every test in the project
     #     covers.test: tests/, src/it/     it runs the tests under these paths
+    #     covers.test.integration: crates/*/tests/   under every folder the layout puts them in
     #
+    # A pattern is the layout's convention, so a new module's tests are covered without a profile line. The most
+    # specific pattern wins across the commands: more literal segments first, then fewer wildcards — a named folder
+    # before the convention it is an exception to, the convention before `**`.
     # The installer writes it where it can tell; a human corrects it where it cannot.
+    best_scope: typing.Optional[typing.Tuple[typing.Tuple[int, int], str]] = None
     for key in test_command_keys(profile):
         scope = profile.get(f"covers.{key}")
         if not scope or not profile.get(key):
             continue
-        for prefix in (part.strip() for part in scope.split(",")):
-            if prefix == "**" or (prefix and joined.startswith(prefix.rstrip("/").lstrip("./"))):
-                return key, profile[key]
+        for pattern in scope_patterns(scope):
+            rank = scope_rank(pattern, joined)
+            if rank is not None and (best_scope is None or rank > best_scope[0]):
+                best_scope = (rank, key)
+    if best_scope:
+        return best_scope[1], profile[best_scope[1]]
     return None, None
 
 
-def discriminates(
-    command: str, flag: str, fmt: str, cwd: str, cache: typing.Dict[str, typing.Tuple[int, str]]
-) -> typing.Tuple[int, str]:
-    """(control_code, control_output) for this command, run once and remembered.
+def scope_patterns(scope: str) -> typing.List[str]:
+    """A `covers.<key>:` value's patterns — separated by commas or blanks, without `./` and a closing `/`."""
+    cleaned = (part.strip().lstrip("./").rstrip("/") for part in re.split(r"[,\s]+", str(scope)) if part.strip())
+    return [part or "**" for part in cleaned]
 
-    Only used where a project has opted out of report evidence: comparing a real run against a run
-    with a selector that cannot exist is weaker — a runner that prints the selector back in its
-    "no tests found" line answers differently without having run anything.
-    """
-    if command not in cache:
-        pattern = fill(fmt, SENTINEL[0], SENTINEL[1], SENTINEL[2])
-        code, output = run(f'{command} {flag} "{pattern}"'.strip(), cwd)
-        cache[command] = (code, normalise(output, cwd))
-    return cache[command]
+
+def scope_rank(pattern: str, path: str) -> typing.Optional[typing.Tuple[int, int]]:
+    """How specifically the folder pattern holds `path` — (literal segments, −wildcard segments) — or None.
+
+    A pattern names a folder and everything under it: `tests`, `crates/*/tests`, `e2e/**`; `*` stands for one
+    segment's characters, `**` for any number of segments."""
+    parts = [part for part in pattern.split("/") if part]
+    regex = ""
+    for part in parts:
+        if part == "**":
+            regex += "(?:[^/]+/)*"
+        else:
+            regex += "".join("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c) for c in part) + "/"
+    if not re.match(regex, path + "/"):
+        return None
+    wild = sum(1 for part in parts if any(c in part for c in "*?"))
+    return len(parts) - wild, -wild
 
 
 def joined_filter(profile: typing.Mapping[str, typing.Any], flag: str, patterns: typing.Sequence[str]) -> str:
@@ -284,18 +310,6 @@ def joined_filter(profile: typing.Mapping[str, typing.Any], flag: str, patterns:
     if separator and len(patterns) > 1:
         return f'{flag} "{separator.join(patterns)}"'.strip()
     return " ".join(f'{flag} "{pattern}"'.strip() for pattern in patterns)
-
-
-#: What a browser runner prints when an action, not an expectation, ran out of time.
-TIMEOUT_RED = re.compile(r"TimeoutError|Timeout \d+ms exceeded|TimeoutException")
-
-
-ASSERTION_RED = re.compile(r"expect\(|AssertionError|AssertionFailedError|Expected\b|assert", re.IGNORECASE)
-
-
-def red_on_timeout(output: typing.Optional[str]) -> bool:
-    """A red that came from an action's timeout with no expectation in sight."""
-    return bool(TIMEOUT_RED.search(output or "")) and not ASSERTION_RED.search(output or "")
 
 
 def tail(output: str, limit: int = 1200) -> str:

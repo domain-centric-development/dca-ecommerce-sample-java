@@ -12,27 +12,15 @@ from .suite_run import CommandKey
 from .verdict import CheckName, Finding, Said
 
 
-class TitleCheck(Value):
-    """An end-user test's scenario title, and whether the test is reported under it."""
-
-    title: Detail
-    _reported: bool
-
-    @property
-    def reported(self) -> bool:
-        """Whether the test is reported under its scenario's title."""
-        return self._reported
-
-
 class MappedTest(Value):
     """One row of the tests table: the criterion, its test, the file it was found in, the command that runs that
-    file, and — for an end-user test of a titled scenario — its title check."""
+    file, and — for an end-user test of a titled scenario — the title its runner reports it under."""
 
     key: ScenarioKey
     selector: Selector
     place: typing.Optional[Place]
     command: typing.Optional[CommandKey]
-    title: typing.Optional[TitleCheck]
+    title: typing.Optional[Detail]
 
 
 class TestTable(Value):
@@ -133,10 +121,12 @@ class TestChange(enum.Enum):
 
 class TestEdit(enum.Enum):
     """What a story did to a test that existed before it: kept it (lines added only), arranged it anew with every
-    assertion kept, switched it off, or changed what it expects."""
+    assertion kept, moved the assertions it no longer makes itself into a test file it calls, switched it off, or
+    changed what it expects."""
 
     KEPT = "kept"
     ARRANGED = "arranged"
+    MOVED = "moved"
     SWITCHED_OFF = "switched off"
     CHANGED = "changed"
 
@@ -147,6 +137,13 @@ class TestDiff(Value):
     _switched_off: bool
     _lines_kept: bool
     _assertions_kept: bool
+    _moved: bool = False
+
+    @property
+    def moved(self) -> bool:
+        """Whether every assertion the test no longer makes itself is made, unweakened, in a test file the story
+        changed or added that the test calls — or, for a test file that is gone, that carries its test names."""
+        return self._moved
 
     @property
     def switched_off(self) -> bool:
@@ -165,12 +162,15 @@ class TestDiff(Value):
 
     def edit(self) -> TestEdit:
         """An added line that switches the test off outweighs all; every line still there in its order is kept;
-        every assertion still there is an arrangement; anything else changes what the test expects."""
+        every assertion still there is an arrangement; every missing one made where the test now calls it is a move;
+        anything else changes what the test expects."""
         if self.switched_off:
             return TestEdit.SWITCHED_OFF
         if self.lines_kept:
             return TestEdit.KEPT
-        return TestEdit.ARRANGED if self.assertions_kept else TestEdit.CHANGED
+        if self.assertions_kept:
+            return TestEdit.ARRANGED
+        return TestEdit.MOVED if self.moved else TestEdit.CHANGED
 
 
 class ChangedTest(Value):
@@ -205,16 +205,44 @@ class RenamedTest(Value):
     renames: typing.Tuple[Rename, ...]
 
 
+class MovedTest(Value):
+    """A test whose missing assertions are made in other test files of the story: the test, and where they went."""
+
+    place: Place
+    to: typing.Tuple[Place, ...]
+    #: whether the test file is gone — its tests carried on under their names in the destination
+    _gone: bool = False
+
+    @property
+    def gone(self) -> bool:
+        """Whether the test file is gone, its tests carried on under their names in the destination."""
+        return self._gone
+
+
+class DeduplicatedTest(Value):
+    """A test that no longer makes an assertion one to one, each one it dropped still made, unweakened, by a test
+    beside it or in another test file — a duplicate gone: the test, how it differs, and where they are still made."""
+
+    place: Place
+    how: TestChange
+    still: typing.Tuple[Place, ...]
+
+
 class KeptTests(Value):
     """The tests that existed before the story, against their baseline: the ones that no longer expect what they
     did, the ones whose baseline git lost, the ones changed only around their assertions, the ones that follow a
-    rename, the ones whose locators find the same stable markers on another path."""
+    rename, the ones whose locators find the same stable markers on another path, the ones whose assertions moved
+    into another test file."""
 
     changed: typing.Tuple[ChangedTest, ...]
     lost: typing.Tuple[Place, ...]
     arranged: typing.Tuple[Place, ...]
     renamed: typing.Tuple[RenamedTest, ...] = ()
     relocated: typing.Tuple[Place, ...] = ()
+    moved: typing.Tuple[MovedTest, ...] = ()
+    #: the changed tests that only dropped a duplicate — changed for every story but a task that cleans its tests'
+    #: class
+    deduplicated: typing.Tuple[DeduplicatedTest, ...] = ()
 
 
 class PlannedTestChange(Value):
@@ -241,7 +269,8 @@ class RedProof(Value):
 
 class SpecDelta(Value):
     """The plan's `## Spec delta` against the story and the spec as it stands, as the spec's rules read it: what is
-    wrong with it, the criteria that hold and that the story changes or removes, how many it adds and leaves."""
+    wrong with it, the criteria that hold and that the story changes or removes, how many it adds and leaves, and how
+    many criteria it moves between features."""
 
     plan: Place
     target: Place
@@ -249,6 +278,15 @@ class SpecDelta(Value):
     touched: typing.Tuple[ScenarioKey, ...]
     adds: Count
     holds: Count
+    moved: Count = Count(0)
+
+
+class SpecShape(Value):
+    """The shape of the spec where the story stands against the main line it started from (or integrates into): the
+    problems the main line had already — no story's — and the ones the story's change brings."""
+
+    before: typing.Tuple[Detail, ...]
+    brought: typing.Tuple[Detail, ...]
 
 
 class SpecTests(Value):

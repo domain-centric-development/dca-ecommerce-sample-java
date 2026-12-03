@@ -1,6 +1,7 @@
 """The stack profile as delivery reads it: which model a tool runs a stage on, which commands a stage may run, which
-skills carry the stages and the reviews, and the judge's perspectives. The profile's file is the project's; what its
-keys mean for a run is decided here, once."""
+skills carry the stages, the rule sets the project writes and is checked by — the skills the stages that write the
+change carry —, and the judge's perspectives. The profile's file is the project's; what its keys mean for a run is
+decided here, once."""
 
 from __future__ import annotations
 
@@ -8,21 +9,27 @@ import re
 import typing
 
 from ....building_blocks import Value
-from .stage import StageName
+from .stage import Stage, StageName, Trait
 from .usage import ModelName
 
 #: The profile's command keys whose first word a stage may run; every `test.<name>:` is one as well.
-COMMAND_KEYS = ("compile", "test", "e2eTest", "architecture", "format", "formatFix")
+COMMAND_KEYS = ("compile", "test", "e2eTest", "architecture", "lint", "format", "formatFix")
 
-#: The judge's built-in perspectives — part of the method, never switched off; `reviews:` in the profile adds more.
-BUILT_IN_PERSPECTIVES = ("ddd", "hexagonal", "clean-code")
+#: The judge's own passes — part of the method, never switched off — and the rule set that carries each where a stage
+#: that writes the change carries it. The one list of names: `factory.sh update` writes a profile's old perspectives
+#: into the stage carriers by it. Any other rule set is a pass of its own name.
+PERSPECTIVE_RULE_SETS = (("ddd", "review-ddd"), ("hexagonal", "review-hexagonal"), ("clean-code", "clean-code"))
+BUILT_IN_PERSPECTIVES = tuple(perspective for perspective, _rule_set in PERSPECTIVE_RULE_SETS)
 
-#: The keys that name a skill: a stage's carrier, a review's, the knowledge skill.
-CARRIER_KEY = re.compile(r"^(carrier\.[a-z]+|review\.[a-z-]+|knowledge)$")
+#: The keys that name skills: a stage's carriers or a role's (`carrier.<name>`, a list), the knowledge skill (one).
+CARRIER_KEY = re.compile(r"^(carrier\.[a-z]+|knowledge)$")
+KNOWLEDGE_KEY = "knowledge"
+#: The carriers of a stage that writes production code (`Trait.GUARDED`) beside its own.
+GUARD_KEY, FRONTEND_KEY = "carrier.guard", "carrier.frontend"
 
 
 class ProfileKey(Value):
-    """A key of the profile as the project wrote it — `model.claude.build`, `test.integration`, `reviews`."""
+    """A key of the profile as the project wrote it — `model.claude.build`, `test.integration`, `carrier.build`."""
 
     value: str
 
@@ -37,6 +44,10 @@ class ProfileValue(Value):
         parts = self.value.split()
         return ProfileValue(parts[0] if parts else "")
 
+    def skill(self) -> SkillName:
+        """The skill a carrier word names, without a `plugin:` prefix — one skill named twice is loaded once."""
+        return SkillName(self.value.rsplit(":", 1)[-1])
+
 
 class ToolName(Value):
     """An agent tool by its record's name — `claude`, `codex`, `opencode`."""
@@ -45,9 +56,13 @@ class ToolName(Value):
 
 
 class SkillName(Value):
-    """A skill by its folder's name, without the plugin prefix — `dca-modelling`, `review-ddd`."""
+    """A skill by its folder's name, without the plugin prefix — `dca-modelling`, `clean-code`."""
 
     value: str
+
+
+#: The skill that holds the review's procedure and its report; the rule sets are loaded beside it.
+REVIEW_SKILL = SkillName("review")
 
 
 #: The profile's key for the tool every unit runs with unless a `tool.<unit>` names another.
@@ -55,20 +70,21 @@ TOOL_KEY = ProfileKey("tool")
 
 
 class Unit(Value):
-    """What a tool process runs: a stage (`build`), a shared window (`builder`), a review (`review:ddd`)."""
+    """What a tool process runs: a stage (`build`), a shared window (`builder`), the review (`review`)."""
 
     value: str
 
     def keys(self, family: ProfileKey) -> typing.Tuple[ProfileKey, ...]:
-        """The profile's keys for it under <family>, most specific first: `tool` and `review:ddd` →
-        `tool.review.ddd`, `tool.review`."""
+        """The profile's keys for it under <family>, most specific first: `tool` and `request:wish` →
+        `tool.request.wish`, `tool.request`."""
         unit = self.value.replace(":", ".")
         head = unit.split(".")[0]
         return tuple(ProfileKey(f"{family.value}.{name}") for name in (unit,) + ((head,) if head != unit else ()))
 
 
 class Perspective(Value):
-    """One way the judge looks at a story, and the skill it looks with."""
+    """One way the judge looks at a story, and the rule set it looks with — empty for a built-in pass the profile names
+    no rule set for."""
 
     name: SkillName
     carrier: SkillName
@@ -88,8 +104,8 @@ class StackProfile(Value):
         return next((found for found in (self.get(key).head() for key in keys) if found.value), ProfileValue(""))
 
     def tool_for(self, unit: Unit) -> ToolName:
-        """`tool.<unit>` (a review `tool.review.<perspective>`, then `tool.review`), else `tool`; empty where the
-        profile names none and the run's tool stands."""
+        """`tool.<unit>` (the review `tool.review`), else `tool`; empty where the profile names none and the run's tool
+        stands."""
         return ToolName(self.first_of(unit.keys(TOOL_KEY) + (TOOL_KEY,)).value)
 
     def effort_for(self, tool: ToolName, unit: Unit) -> ProfileValue:
@@ -117,26 +133,64 @@ class StackProfile(Value):
                     heads.append(head)
         return tuple(heads)
 
-    def carrier_entries(self) -> typing.Tuple[typing.Tuple[ProfileKey, ProfileValue], ...]:
-        """Every key that names a skill, with the skill as written (a `plugin:` prefix kept)."""
-        return tuple((key, value.head()) for key, value in self.entries
-                     if CARRIER_KEY.match(key.value) and value.head().value)
+    def carrier_words(self, key: ProfileKey) -> typing.Tuple[ProfileValue, ...]:
+        """The skills a carrier key names, as written (a `plugin:` prefix kept), once each, in its order — a comma list,
+        brackets around it or not; `knowledge:` names one."""
+        words = [word for word in re.split(r"[,\s\[\]]+", self.get(key).value) if word]
+        if key.value == KNOWLEDGE_KEY:
+            words = words[:1]
+        return tuple(ProfileValue(word) for word in dict.fromkeys(words))
 
-    def carriers(self) -> typing.Tuple[SkillName, ...]:
-        """The skills the profile names, without a `plugin:` prefix, sorted and once each."""
-        return tuple(SkillName(name) for name in sorted({value.value.rsplit(":", 1)[-1]
-                                                         for _key, value in self.carrier_entries()}))
-
-    def perspectives(self) -> typing.Tuple[Perspective, ...]:
-        """The three built-ins and the profile's `reviews:`, each with the skill `review.<name>:` names — its
-        plugin prefix dropped — or `review-<name>` where the profile names none."""
-        names = list(BUILT_IN_PERSPECTIVES)
-        for extra in re.split(r"[,\s]+", self.get(ProfileKey("reviews")).value):
-            if extra and extra not in names:
-                names.append(extra)
-        found = []
-        for name in names:
-            carrier = self.get(ProfileKey(f"review.{name}")).head().value
-            found.append(Perspective(SkillName(name), SkillName(carrier.rsplit(":", 1)[-1] if carrier
-                                                                else f"review-{name}")))
+    def stage_carriers(self, stage: Stage) -> typing.Tuple[typing.Tuple[ProfileKey, ProfileValue], ...]:
+        """The skills <stage> loads, each with the key that names it: its own (`carrier.<stage>`), the guard and the
+        frontend craft where it writes production code, the method's knowledge — in that order, a skill named under two
+        keys once, under the first."""
+        keys = [ProfileKey(f"carrier.{stage.name.value}")]
+        if Trait.GUARDED in stage.traits:
+            keys += [ProfileKey(GUARD_KEY), ProfileKey(FRONTEND_KEY)]
+        keys.append(ProfileKey(KNOWLEDGE_KEY))
+        found: typing.List[typing.Tuple[ProfileKey, ProfileValue]] = []
+        for key in keys:
+            for word in self.carrier_words(key):
+                if word.skill() not in [earlier.skill() for _key, earlier in found]:
+                    found.append((key, word))
         return tuple(found)
+
+    def written_carriers(self, stages: typing.Iterable[Stage]) -> typing.Tuple[SkillName, ...]:
+        """The skills the stages that decide or write the change (`Trait.WRITES`) load, without a `plugin:` prefix, once
+        each, in the stages' order — the candidates for the project's rule sets."""
+        return tuple(dict.fromkeys(word.skill() for stage in stages if Trait.WRITES in stage.traits
+                                   for _key, word in self.stage_carriers(stage)))
+
+    def rule_sets(self, stages: typing.Iterable[Stage],
+                  declaring: typing.Collection[SkillName]) -> typing.Tuple[SkillName, ...]:
+        """The project's rule sets: the skills the stages that write the change load (`written_carriers`) that declare
+        rule ids (<declaring>, read from the skills' files) — what the one review loads beside the review skill and the
+        only skills a finding's `rule:<skill>/<slug>` resolves in. What is checked is by construction what was loaded;
+        none where no such stage carries one, and the review checks against the project's written rules alone."""
+        return tuple(skill for skill in self.written_carriers(stages) if skill in declaring)
+
+    def carrier_entries(self, stages: typing.Iterable[Stage]) -> typing.Tuple[typing.Tuple[ProfileKey, ProfileValue], ...]:
+        """Every skill a key names, with the key and the skill as written (a `plugin:` prefix kept): each of a carrier
+        key's skills, the knowledge skill — and the review skill beside them where a stage that writes the change
+        carries a skill, its rule sets among them."""
+        found = [(key, word) for key, _value in self.entries if CARRIER_KEY.match(key.value)
+                 for word in self.carrier_words(key)]
+        written = self.written_carriers(stages)
+        if written and REVIEW_SKILL not in written:
+            found.append((ProfileKey(REVIEW_SKILL.value), ProfileValue(REVIEW_SKILL.value)))   # the review process
+        return tuple(found)
+
+    def carriers(self, stages: typing.Iterable[Stage]) -> typing.Tuple[SkillName, ...]:
+        """The skills the profile names, without a `plugin:` prefix, sorted and once each."""
+        return tuple(sorted({value.skill() for _key, value in self.carrier_entries(stages)}, key=lambda skill: skill.value))
+
+    def perspectives(self, rule_sets: typing.Sequence[SkillName]) -> typing.Tuple[Perspective, ...]:
+        """The judge's three built-in passes, each with its rule set where it is among the project's <rule_sets> (else
+        none), then every other rule set as a pass of its own name."""
+        carried = dict(PERSPECTIVE_RULE_SETS)
+        found = [Perspective(SkillName(name), SkillName(carried[name]) if SkillName(carried[name]) in rule_sets
+                             else SkillName("")) for name in BUILT_IN_PERSPECTIVES]
+        found += [Perspective(s, s) for s in rule_sets if s.value not in carried.values()]
+        return tuple(found)
+

@@ -27,8 +27,8 @@ class Statement(Value):
 
 
 class Subdomain(enum.Enum):
-    """How the designed domain classifies a context — what modelling effort it gets, how strict its rules and reviews
-    are; none where the description does not say."""
+    """How the designed domain classifies a context — what modelling effort it gets, never how good its code must
+    be; none where the description does not say."""
 
     CORE = "Core"
     SUPPORTING = "Supporting"
@@ -69,7 +69,7 @@ class TermKind(enum.Enum):
 KIND_WORDS: typing.Tuple[typing.Tuple[TermKind, typing.Tuple[str, ...]], ...] = (
     (TermKind.AGGREGATE, ("aggregate",)),
     (TermKind.IDENTITY, ("(identity", "(id)", "(id,")),
-    (TermKind.VALUE_OBJECT, ("value object",)),
+    (TermKind.VALUE_OBJECT, ("value object", "value")),     # the designed glossary's kind says `value`
     (TermKind.DOMAIN_EVENT, ("domain event", "event")),
     (TermKind.DOMAIN_SERVICE, ("domain service",)),
     (TermKind.DOMAIN_GATEWAY, ("domain gateway", "gateway")),

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import glob
 import os
 import typing
 
 from ..markdown.front_matter import read_text
+from ..platform import paths
 from ....application.profile import Profile
 from ....application.profile_source import ProfileSource
 
@@ -34,6 +36,18 @@ DEFAULTS = {
 
 
 PROFILE_FILE = "dca-factory.profile.yaml"
+
+
+#: Where a project keeps its context map when the profile names none.
+CONTEXT_MAP_CANDIDATES = (
+    "product/domain.md",
+    "docs/context-map.md",
+    "docs/architecture/context-map.md",
+    "context-map.md",
+)
+
+#: The instruction files a tool loads first, in the order they are looked for.
+INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 
 
 #: The method's configuration (WP-99): one file at the project root, flat `key: value`, every key optional — the
@@ -61,9 +75,9 @@ def method_layer(method: typing.Mapping[str, typing.Any]) -> typing.Dict[str, st
     """What the method's configuration gives the factory's profile: a place for every key it names, or that its
     `root:` moves — and `architecture:` from its `verify_command:`. The factory's profile wins over each."""
     layer: typing.Dict[str, str] = {}
-    root = str(method.get("root", "")).strip().replace("\\", "/")
+    root = paths.posix(str(method.get("root", "")).strip())
     for method_key, factory_key, under in METHOD_PLACES:
-        own = str(method.get(method_key, "")).strip().replace("\\", "/")
+        own = paths.posix(str(method.get(method_key, "")).strip())
         if own:
             layer[factory_key] = own
         elif root:
@@ -88,15 +102,19 @@ PLACES_REL: typing.Dict[str, str] = {}
 RELEASE: typing.Dict[str, str] = {}
 
 
+#: The contract the profile declares, read with the places — "" where it declares none.
+DECLARED: typing.Dict[str, str] = {}
+
+
 @contextlib.contextmanager
 def kept_places() -> typing.Iterator[None]:
     """The places as they are, put back afterwards: a call that sets its own (the gate's command line, run in the
     runner's process) leaves the caller's as they were."""
-    kept = dict(PLACES), dict(PLACES_REL), dict(RELEASE)
+    kept = dict(PLACES), dict(PLACES_REL), dict(RELEASE), dict(DECLARED)
     try:
         yield
     finally:
-        for table, before in zip((PLACES, PLACES_REL, RELEASE), kept):
+        for table, before in zip((PLACES, PLACES_REL, RELEASE, DECLARED), kept):
             table.clear()
             table.update(before)
 
@@ -111,12 +129,18 @@ def set_places(profile: typing.Mapping[str, typing.Any], **given: typing.Any) ->
     PLACES.clear()
     PLACES_REL.clear()
     RELEASE["release"] = str(profile.get("release") or "").strip().lower()
+    DECLARED["contract"] = str(profile.get("contract") or "").strip()
     home = factory_home() if in_worktree() else None
     for key in DEFAULTS:
-        relative = str(given.get(key) or "").strip().replace("\\", "/") or location(profile, key)
+        relative = paths.posix(str(given.get(key) or "").strip()) or location(profile, key)
         PLACES_REL[key] = relative
-        PLACES[key] = os.path.join(home, relative).replace("\\", "/") if home and not os.path.isabs(relative) \
+        PLACES[key] = paths.posix_join(home, relative) if home and not os.path.isabs(relative) \
             else relative
+
+
+def declared_contract() -> str:
+    """The contract the profile the places were read from declares — "" where it declares none."""
+    return DECLARED.get("contract", "")
 
 
 def place(key: str) -> str:
@@ -186,7 +210,7 @@ EVIDENCE = "evidence"
 def evidence_rel() -> str:
     """The evidence folder relative to the project: beside the run folder."""
     runs = (PLACES_REL.get("runs") or DEFAULTS["runs"]).rstrip("/")
-    return os.path.join(os.path.dirname(runs) or ".dca-factory", EVIDENCE).replace("\\", "/")
+    return paths.posix_join(os.path.dirname(runs) or ".dca-factory", EVIDENCE)
 
 
 def evidence_dir(runs: str, story_id: typing.Optional[str] = None) -> str:
@@ -200,6 +224,27 @@ def evidence_dir(runs: str, story_id: typing.Optional[str] = None) -> str:
 #: number orders the events, never the clock: two events in one second, a file written in the same second as a gate
 #: ran, are told apart by it. The runner, the gate and the cli append through `journal_append`, nothing else writes.
 JOURNAL = "journal.tsv"
+
+#: Where a story's journal lives while the story is not delivered: beside the committed one, ignored by git (the
+#: project's ignore lets in only `journal.tsv`). A running story appends here, so the main checkout holds no tracked
+#: file a running process keeps changing; the delivery commit makes it the committed journal (`fold_journal`).
+RUNNING_JOURNAL = "journal.running.tsv"
+
+
+def journal_in(folder: str) -> str:
+    """The journal to read in a story's evidence folder: the running one where it exists, else the committed one."""
+    running = os.path.join(folder, RUNNING_JOURNAL)
+    return running if os.path.isfile(running) else os.path.join(folder, JOURNAL)
+
+
+def journals_under(root: str) -> typing.List[str]:
+    """The journal to read of every story under the evidence folder `root` that has one, running or committed."""
+    found = []
+    for folder in sorted(glob.glob(os.path.join(root, "*"))):
+        journal = journal_in(folder)
+        if os.path.isfile(journal):
+            found.append(journal)
+    return found
 
 
 def unquoted(value: str) -> str:
@@ -248,23 +293,35 @@ PROFILE_KEYS = frozenset((
     "claim_remote", "claim_branch_prefix",
     # what declares a test double, where the built-in list does not cover the stack (WP-100)
     "mockMarkers",
+    # how a code symbol is declared, where the built-in pattern does not read the stack — a review's anchor (WP-243)
+    "symbolDefinition",
+    # where the rule selection opts in to experimental rules, `<glob> :: <pattern>` — the plan's facts (WP-243)
+    "experimentalRules",
+    # where the rule selection names the sets it runs and the rules or sets it switches off or only warns,
+    # `<glob> :: <pattern>` — which rules a check of the project holds, left out of its review (WP-235)
+    "ruleSets", "rulesOff",
+    # the platforms the gate hosts run on — a criterion only another platform can prove is a release question (WP-243)
+    "gate.platforms",
     # the tool a run starts its units with where `--tool` names none (WP-95); `tool.<unit>` per unit
     "tool",
     # the commands and how the gate selects and reads a single test
-    "compile", "test", "e2eTest", "architecture", "format", "formatFix",
-    "filterFlag", "filterFormat", "filterJoin", "testReport", "testEvidence",
+    "compile", "test", "e2eTest", "architecture", "lint", "format", "formatFix",
+    "filterFlag", "filterFormat", "filterJoin", "testReport",
     # what the project has, and what must hold
     "required", "checks.backlog", "browser", "screenshots", "integration", "http.stub", "adopt.breakProof", "acceptance", "run",
     # who answers the lessons — the loop keeper (WP-185); unnamed, whoever answers the decisions — and, counted in
     # stories, when a placed lesson comes back and how many stand open at a time (WP-221)
     "lessons", "lessons.backAfter", "lessons.open",
+    # how many open findings of one class in one context make a cleanup task, and how many cleanup drafts stand at a
+    # time (WP-232)
+    "cleanup.after", "cleanup.open",
     # whether only a released story is delivered — a draft, or a story without `status:`, never (WP-192)
     "release",
     # where things are (DEFAULTS), the generated map and the glossary; `backlog` is the older layout's, named by
     # the layout hint
     *DEFAULTS, "contextMap", "glossary", "backlog",
     # what the stages read and how the runner starts them
-    "knowledge", "knowledge.read", "reviews", "stages", "parallel", "stageTimeout", "sessionUsage", "contract",
+    "knowledge", "knowledge.read", "stages", "parallel", "stageTimeout", "sessionUsage", "contract",
     # how long a delivered story's raw streams and snapshots are kept (WP-150)
     "evidence.keepDays",
     # `model` alone is refused by the model check, which names the right form
@@ -280,9 +337,35 @@ PROFILE_KEYS = frozenset((
 ))
 
 #: Key families: `<prefix><name>`, with an open list of names — a test command (`test.integration`), what a
-#: command covers (`covers.test`), a carrier (`carrier.build`), a perspective's reviewer (`review.ddd`), a model
-#: (`model.claude`, `model.claude.tidy`; the model check holds tool and stage).
-PROFILE_FAMILIES = ("test.", "covers.", "carrier.", "review.", "model.", "tool.", "effort.", "layer.")
+#: command covers (`covers.test`), a carrier (`carrier.build`), a model (`model.claude`, `model.claude.tidy`; the model
+#: check holds tool and stage).
+PROFILE_FAMILIES = ("test.", "covers.", "carrier.", "model.", "tool.", "effort.", "layer.", "refusedTypes.")
+
+#: Keys an earlier contract read and this one does not, with what took their place — a profile that still declares one
+#: is told so by the contract check, never ignored without a word. A key ending in `.` names a family.
+RETIRED_KEYS = {
+    "title": "since contract 50 a test's title is what the runner's report names it — the gate reads no title from the "
+             "test's source; delete the line",
+    "title.": "since contract 50 a test's title is what the runner's report names it — the gate reads no title from "
+              "the test's source; delete the line",
+    "review.": "since contract 51 one review process checks against the rule sets the stages that write the change "
+               "carry — `factory.sh update` writes the skill this line names into the carrier of the stage it belongs "
+               "to and removes the line",
+    "reviews": "since contract 51 the rule sets are the skills with rule ids the stages that write the change carry — "
+               "`factory.sh update` writes each skill this line names into the carrier of the stage it belongs to and "
+               "removes the line",
+    "rule_sets": "since contract 51 the rule sets are the skills with rule ids the stages that write the change carry "
+                 "— `factory.sh update` writes each skill this line names into the carrier of the stage it belongs to "
+                 "and removes the line",
+}
+
+
+def retired_profile_key(key: str) -> typing.Optional[str]:
+    """What replaced <key>, where an earlier contract read it — None for a key no contract retired."""
+    if key in RETIRED_KEYS and not key.endswith("."):
+        return RETIRED_KEYS[key]
+    return next((why for family, why in RETIRED_KEYS.items()
+                 if family.endswith(".") and key.startswith(family) and len(key) > len(family)), None)
 
 
 def unknown_profile_keys(profile: typing.Mapping[str, typing.Any]) -> typing.List[typing.Tuple[str, typing.Optional[str]]]:
@@ -318,7 +401,7 @@ def findings_dir() -> str:
 def findings_rel() -> str:
     """The project's findings folder relative to the project, as the profile places the epics."""
     epics = (PLACES_REL.get("epics") or DEFAULTS["epics"]).rstrip("/")
-    return os.path.join(os.path.dirname(epics) or ".", PROJECT_FINDINGS).replace("\\", "/")
+    return paths.posix_join(os.path.dirname(epics) or ".", PROJECT_FINDINGS)
 
 
 def shown(path: str) -> str:
@@ -327,14 +410,14 @@ def shown(path: str) -> str:
     home = factory_home()
     if home and in_worktree():
         absolute, here = os.path.abspath(path), os.path.abspath(os.getcwd())
-        if absolute.startswith(home + os.sep) and not absolute.startswith(here + os.sep):
-            return os.path.relpath(absolute, home).replace(os.sep, "/")
-    return os.path.relpath(path).replace(os.sep, "/")
+        if paths.below(absolute, home) and not paths.below(absolute, here):
+            return paths.relative(absolute, home)
+    return paths.relative(path)
 
 
 def location(profile: typing.Mapping[str, typing.Any], key: str) -> str:
     """Where the profile puts one part of the project description, or its default under `product/`."""
-    return str(profile.get(key, "")).strip().replace("\\", "/") or DEFAULTS[key]
+    return paths.posix(str(profile.get(key, "")).strip()) or DEFAULTS[key]
 
 
 def resolve_profile(given: typing.Optional[str], cwd: str) -> typing.Optional[str]:

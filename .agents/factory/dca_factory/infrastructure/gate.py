@@ -5,11 +5,16 @@ record never imports the checks."""
 
 from __future__ import annotations
 
+import contextlib
+import os
+
 import typing
 
 from ..delivery.adapter.outgoing.files.owned_files import owned_end, record_owned
-from ..delivery.adapter.outgoing.files.snapshots import record_base, record_changes
+from ..delivery.adapter.outgoing.files.snapshots import record_base
+from ..delivery.adapter.outgoing.files.change_sets import record_changes
 from ..delivery.adapter.outgoing.git.checkout import Checkouts
+from ..sharedkernel.adapter.outgoing.platform.files import open_utf8
 from .workflow import load_workflow
 
 # the stages and the rules, from their repositories — once per process, held against every binding
@@ -19,10 +24,12 @@ load_workflow()
 if typing.TYPE_CHECKING:
     from ..delivery.application.backlog.check_backlog import CheckBacklogInputPort
     from ..delivery.application.delivery.check_change import CheckChangeInputPort
+    from ..delivery.application.delivery.end_commit import EndCommitInputPort
     from ..delivery.application.delivery.check_parity import CheckParityInputPort
     from ..delivery.application.delivery.check_stage import Verdict
     from ..delivery.application.description.check_description import CheckDescriptionInputPort
     from ..delivery.application.profile.check_profile import CheckProfileInputPort
+    from ..delivery.application.delivery.sift_reviews import SiftReviewsInputPort
 
 Profile = typing.Mapping[str, typing.Any]
 #: The gate's report of a run over a story, said for the story's id; its exit.
@@ -48,9 +55,19 @@ def check_change(cwd: str, profile: Profile) -> CheckChangeInputPort:
     return gate_checks.check_change(cwd, profile)
 
 
+def end_commit(cwd: str) -> EndCommitInputPort:
+    from . import gate_checks
+    return gate_checks.end_commit(cwd)
+
+
 def check_parity() -> CheckParityInputPort:
     from . import gate_checks
     return gate_checks.check_parity()
+
+
+def sift_reviews(cwd: str, runs: str, profile: Profile) -> SiftReviewsInputPort:
+    from . import gate_checks
+    return gate_checks.sift_reviews(cwd, runs, profile)
 
 
 def check_profile(profile: Profile) -> CheckProfileInputPort:
@@ -108,6 +125,17 @@ def story_base(cwd: str, runs: str, story_id: str, checkouts: typing.Optional[Ch
     record_base(cwd, runs, story_id, checkouts)
 
 
+def list_stage_files(cwd: str, runs: str, story_id: str, stage: str) -> None:
+    """A listing stage's hand-over (test, build, tidy) completed from what the stage changed — only paths added, to a
+    hand-over that exists. The list is the factory's to know; the stage writes why, never the list."""
+    from ..delivery.adapter.outgoing.files.skeletons import FILES_SECTIONS, files_list   # the checks' side, on use
+    from ..delivery.adapter.outgoing.pipeline.stage_rows import stage_files
+    if stage not in FILES_SECTIONS or not os.path.isfile(os.path.join(runs, story_id, stage_files()[stage])):
+        return
+    with open_utf8(os.devnull, "w") as null, contextlib.redirect_stdout(null), contextlib.redirect_stderr(null):
+        files_list(runs, story_id, stage, cwd)
+
+
 def stage_changes(cwd: str, runs: str, story_id: str, stage: str) -> None:
     """What a stage changed, from the snapshots."""
     record_changes(cwd, runs, story_id, stage)
@@ -129,8 +157,14 @@ class GateCall:
     def check_parity(self) -> CheckParityInputPort:
         return check_parity()
 
+    def end_commit(self, cwd: str) -> EndCommitInputPort:
+        return end_commit(cwd)
+
     def check_profile(self, profile: Profile) -> CheckProfileInputPort:
         return check_profile(profile)
+
+    def sift_reviews(self, cwd: str, runs: str, profile: Profile) -> SiftReviewsInputPort:
+        return sift_reviews(cwd, runs, profile)
 
     def check_description(self, cwd: str, profile: typing.Mapping[str, str]) -> CheckDescriptionInputPort:
         return check_description(cwd, profile)
@@ -149,6 +183,9 @@ class GateCall:
 
     def stage_changes(self, cwd: str, runs: str, story_id: str, stage: str) -> None:
         stage_changes(cwd, runs, story_id, stage)
+
+    def list_changed_files(self, cwd: str, runs: str, story_id: str, stage: str) -> None:
+        list_stage_files(cwd, runs, story_id, stage)
 
     def story_base(self, cwd: str, runs: str, story_id: str) -> None:
         story_base(cwd, runs, story_id, self._checkouts)

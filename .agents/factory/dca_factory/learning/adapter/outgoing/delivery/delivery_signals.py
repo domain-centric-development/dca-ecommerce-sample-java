@@ -4,15 +4,17 @@ already asked."""
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import typing
 
 from .....delivery.api import learning as delivery
 from .....sharedkernel.adapter.outgoing.profile.profile_files import read_profile, resolve_profile
 from ....application.shared.lesson_signals import LessonSignals
-from ....domain.model.lesson import (BACK_AFTER, Decided, Evidence, LessonKind, LessonPlace, OPEN_AT_ONCE, Signal,
+from ....domain.model.effect import StoryRun
+from ....domain.model.lesson import (BACK_AFTER, Decided, Evidence, FixedBy, LessonKind, LessonPlace, OPEN_AT_ONCE, Signal,
                                      SignalKey)
-from ....domain.model.words import Count, Detail, StoryId
+from ....domain.model.words import Count, Detail, Moment, StoryId
 
 #: A rule id as a finding names it: two or more upper-case words and a number — `DCA-HEX-014`, `STAGE-PLAN-9B`; a
 #: story id (`US-3`) is not one.
@@ -25,10 +27,13 @@ CITATION = re.compile(r"\s*\(([^()]*)\)\s*$")
 #: The option a person chose, where the answer opens with it (`a — …`): the same words after another key are the
 #: same answer.
 OPTION_KEY = re.compile(r"^[a-z]\s+[—-]+\s+")
-#: The file of the project description a question's tag points to — where its answer would be said once.
+#: The file of the project description a question's tag points to — where its answer would be said once. A word of a
+#: context is said in its own glossary (`GLOSSARY`), never in the designed domain, which holds the contexts and how
+#: they relate.
+GLOSSARY = "glossary"
 TAG_FILES = {
     "scope": "overview.md", "behaviour": "overview.md", "page-layout": "overview.md",
-    "domain-term": "domain.md", "domain-boundary": "domain.md",
+    "domain-term": GLOSSARY, "domain-boundary": "domain.md",
     "failure": "tech.md", "test-level": "tech.md", "test-data": "tech.md", "persistence": "tech.md",
     "integration": "tech.md", "dependency": "tech.md",
 }
@@ -45,7 +50,8 @@ def finding_signals(story: StoryId, row: Published) -> typing.List[Signal]:
     throws different words together. A finding that names none of them is counted nowhere: what is the same could
     not be told without guessing."""
     perspective, defect, outcome = row["perspective"], row["defect"], row.get("outcome", "")
-    evidence = Evidence(story, Detail(f"{story.value}#{row['n']}" + (f" ({outcome})" if outcome else "")))
+    evidence = Evidence(story, Detail(f"{story.value}#{row['n']}" + (f" ({outcome})" if outcome else "")),
+                        fixed_by=FixedBy.TIDY if row.get("status", "") == "fixed-by-tidy" else FixedBy.NOBODY)
     rule = RULE_ID.search(defect)
     code = DOMAIN_CODE.match(defect)
     found = []
@@ -65,11 +71,20 @@ def finding_signals(story: StoryId, row: Published) -> typing.List[Signal]:
     return found
 
 
+def cleaned_class(signal: Signal, cleans: str) -> bool:
+    """A finding made in a cleanup task about the class that task cleans: it counts for the open findings, never for
+    that class's lesson — the task's own reviewers find what it cleans, and the lesson would return with every task."""
+    if not cleans:
+        return False
+    return signal.key.value == cleans or (signal.within is not None and signal.within.value == cleans)
+
+
 def assumption_signals(story: StoryId, answered: typing.Sequence[str],
-                       tags: typing.Optional[typing.Mapping[str, str]] = None) -> typing.List[Signal]:
+                       tags: typing.Optional[typing.Mapping[str, str]] = None, glossary: str = "") -> typing.List[Signal]:
     """The story's answered assumptions, each its own key — the source it ends with aside, as its evidence: the same
     source in several stories is one answer. A line without one is its story's own. Where the source is a record of
-    a known tag (<tags>: record id → tag), the file of the description that tag points to."""
+    a known tag (<tags>: record id → tag), the file of the description that tag points to — for a word, the story's
+    context's <glossary>."""
     found = []
     for text in answered:
         line = text.strip().rstrip(".")
@@ -79,23 +94,25 @@ def assumption_signals(story: StoryId, answered: typing.Sequence[str],
             continue
         source = cited.group(1).strip() if cited else ""
         file = TAG_FILES.get((tags or {}).get(source, ""))
+        if file == GLOSSARY:
+            file = glossary or None
         found.append(Signal(LessonKind.ASSUMPTION, SignalKey(said),
                             Evidence(story, Detail(f"answered in {source}" if source else f"{story.value} assumptions")),
                             said=Detail(said), file=Detail(file) if file else None))
     return found
 
 
-#: The check a gate refuses on while a question waits for a person — the question itself, counted as its own kind.
-ASKING_CHECKS = frozenset({"decisions"})
+#: A run's question its story's sources already showed: a miss of the review by fresh readers (WP-230). Its
+#: correction goes into the readers' brief or into a script of the backlog check.
+SEEN_AT_WRITING = "story-review/missed"
 
 
 def refusal_signals(story: StoryId, refusals: typing.Sequence[Published]) -> typing.List[Signal]:
-    """The checks a gate refused the story on, each once; the check that stops for a question left out."""
+    """The checks a gate refused the story on, each once — delivery's refusals, a person's question never among them
+    (the journal keeps the stop's kind)."""
     found: typing.Dict[str, Signal] = {}
     for refusal in refusals:
         check = refusal["check"]
-        if check in ASKING_CHECKS:
-            continue
         found.setdefault(check, Signal(LessonKind.REFUSAL, SignalKey(check), Evidence(
             story, Detail(f"{story.value} journal: {refusal['stage']} gate refused {check}"))))
     return list(found.values())
@@ -117,21 +134,27 @@ class DeliverySignals(LessonSignals):
         for story in stories:
             sid = StoryId(story["id"])
             contexts[sid.value] = story["context"]
-            found += assumption_signals(sid, story["answered"], tags)
+            found += assumption_signals(sid, story["answered"], tags, story.get("glossary", ""))
+            cleans = story.get("cleans", "")
             for row in story["findings"]:
-                found += finding_signals(sid, row)
+                found += [signal for signal in finding_signals(sid, row) if not cleaned_class(signal, cleans)]
         for story in sorted(stories, key=lambda s: s["id"]):
             found += refusal_signals(StoryId(story["id"]), story["refusals"])
         for record in records:
-            story, rid = StoryId(record["story"]), Detail(record["id"])
+            owner, rid = StoryId(record["story"]), Detail(record["id"])
             if record["acceptance"]:
                 if record["correction"]:
-                    found.append(Signal(LessonKind.CORRECTION, SignalKey(record["correction"]), Evidence(story, rid)))
+                    found.append(Signal(LessonKind.CORRECTION, SignalKey(record["correction"]), Evidence(owner, rid)))
                 continue
+            if record.get("seen"):
+                found.append(Signal(LessonKind.QUESTION, SignalKey(SEEN_AT_WRITING), Evidence(owner, rid)))
             if record["tag"]:
                 found.append(Signal(LessonKind.QUESTION,
-                                    SignalKey(f"{contexts.get(story.value, '-')}/{record['tag']}"), Evidence(story, rid)))
-        return found
+                                    SignalKey(f"{contexts.get(owner.value, '-')}/{record['tag']}"), Evidence(owner, rid)))
+        began = {s["id"]: Moment(s["began"]) for s in stories if s.get("began")}
+        return [dataclasses.replace(signal, evidence=dataclasses.replace(
+                    signal.evidence, began=began.get(signal.evidence.story.value)))
+                for signal in found]
 
     def back_after(self) -> Count:
         return self._count("lessons.backAfter", BACK_AFTER)
@@ -154,5 +177,11 @@ class DeliverySignals(LessonSignals):
             said = lesson["answer"]
             found.append(Decided(kind, SignalKey(lesson["key"]),
                                  LessonPlace.named(Detail(said)) if said is not None else None, stories,
-                                 Detail(lesson["id"])))
+                                 Detail(lesson["id"]), Moment(lesson["at"]) if lesson.get("at") else None))
         return found
+
+    def runs(self) -> typing.Sequence[StoryRun]:
+        changed = delivery.changed_lines(self._cwd)
+        return [StoryRun(StoryId(s["id"]), Moment(s["began"]) if s.get("began") else None,
+                         Count(changed.get(s["id"], 0)))
+                for s in delivery.stories(self._cwd, self._epics) if s["id"] in changed]

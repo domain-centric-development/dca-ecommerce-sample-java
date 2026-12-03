@@ -9,8 +9,10 @@ from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from ..files.hand_over_patterns import MAPPING_ROW, SELECTOR
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_front_matter, read_text
 from .....sharedkernel.adapter.outgoing.markdown.sections import section_of
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
+from .....sharedkernel.adapter.outgoing.profile.profile_files import place, shown
 from .....spec.api import (
-    context_files, derived, feature_name, journeys_path, merge, read_context, read_delta, read_spec, render_spec,
+    context_files, context_folder, derived, GLOSSARY_FILE, feature_name, journeys_path, merge, read_context, read_delta, read_spec, render_spec,
     scenarios_path, story_entries)
 from ....application.shared.story_spec import SpecChange
 from ....domain.model.story import StoryId
@@ -52,9 +54,8 @@ class StorySpecFiles(StorySpec):
             own = [item for item in spec if item["feature"] == read["feature"]] if not journeys_hold(front) \
                 else spec
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "w", encoding="utf-8") as handle:
-                handle.write(render_spec(read_spec(target)[0], merge(own, read["story"], read_delta(""), {}),
-                                         str(front.get("context", "")).strip() or "Spec"))
+            write_utf8(target, render_spec([], merge(own, read["story"], read_delta(""), {}),
+                                           str(front.get("context", "")).strip() or "Spec"))
         return SpecChange(tuple(item["key"] for item in added), target)
 
 
@@ -64,6 +65,13 @@ def spec_target(front: Front) -> typing.Optional[str]:
     if journeys_hold(front):
         return journeys_path()
     return scenarios_path(front["context"], front.get("feature")) if str(front.get("context", "")).strip() else None
+
+
+def glossary_place(front: Front) -> str:
+    """The project path of the glossary a story's context keeps its words in — "" for a story that names no
+    context."""
+    context = str(front.get("context", "")).strip()
+    return shown(os.path.join(place("spec"), context_folder(context), GLOSSARY_FILE)) if context else ""
 
 
 def story_spec(front: Front) -> typing.Tuple[typing.Optional[str], Entries, typing.Set[str], str]:
@@ -87,8 +95,7 @@ def spec_backing(cwd: str, story_id: str, body: str, story_path: typing.Optional
            for l in section_of(body, "changed expectations") or []):
         return "the story's `## Changed expectations`"
     try:
-        answered = [str(f["id"]).strip() for p, f, b, state, a in records_of(story_id, story_path)
-                    if record_of(os.path.splitext(os.path.basename(p))[0], f, b, state, a).backs_change()]
+        answered = [r.id for r in records_of(story_id, story_path) if record_of(r).backs_change()]
     except GateError:
         answered = []
     return f"decision {', '.join(answered)}" if answered else ""

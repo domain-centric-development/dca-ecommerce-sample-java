@@ -17,16 +17,25 @@ from .hand_over_patterns import MAPPING_ROW, SELECTOR
 from ..pipeline.stage_rows import stage_named, stage_files, stage_order
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_front_matter, read_text
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, place, read_profile, resolve_profile
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import posix
 from .....spec.api import derived, placement_lines, story_entries
 from ....domain.service.design_checks import CLAUSES_MARKER, INVARIANTS_MARKER
 from ....domain.service.test_checks import HANDOVER_BUDGET
 from .criteria_files import criteria_of
-from ....application.profile.profile_rules import BUILT_IN_PERSPECTIVES
 from .delivery_files import plan_proposals
 from .design_files import plan_invariants, read_clause_rows, read_invariant_rows, scenario_clauses
-from .decision_record_files import NOTHING
-from .snapshots import git_tree, listed_files, snapshot_reason, tree_changes
+from .hand_over_files import carried
+from ....domain.service.stage_brief import FIELD_SAID
+from ....domain.model.stage import StageName
+from .brief_files import skeleton_head
+from .red_ledger_files import proven_digests, red_record, RED_LEDGER
+from .story_layout import file_digest
+from .snapshots import listed_files
+from .change_sets import stage_change, story_change
 from .stage_evidence_files import contract_of
+from .plan_fact_files import rendered_facts
+from .review_report_files import KEPT_FILE, review_form
 from .story_layout import journeys_hold, find_story, story_kind
 from ..spec.story_spec_files import story_spec
 
@@ -57,7 +66,7 @@ def contract_body(stage: str, runs: str) -> typing.Optional[str]:
     path rule, the section names — taken from the constants the checks read, so the two cannot drift apart
     without this text changing with them."""
     folder = f"{runs}/<story>"
-    evidence = f"{evidence_dir(runs)}/<story>".replace(os.sep, "/")
+    evidence = posix(f"{evidence_dir(runs)}/<story>")
     if stage == stage_of(Role.PLANS):
         return f"""{CONTRACT_HEAD}
 
@@ -68,17 +77,22 @@ plan — {folder}/plan.md (gate before the stage: story, epic, context map, deci
   The test gate reads `level: browser-only` here (`levels`); a key is `[a-z0-9][a-z0-9-]*`
 - `## Invariants`: one line per aggregate, entity, value object or domain service `## Changes` names —
   `- <Element>: <rule>; <rule>` with its guards (required, trimmed, in range), or `- <Element>: none — <why>`.
-  The test gate reads it (`invariants`): each named rule needs a unit test in tests.md's `## Notes`.
+  The plan gate refuses a domain type of `## Changes` without its line (`invariants`); the test gate holds each
+  named rule to a unit test of its own in tests.md's `gate:invariants` table.
   An adopted story names the domain types its scenarios exercise instead, or `- none — <why>`: the line is required
 - `## Spec delta`: the story against its context's spec (`product/spec/<context>/scenarios.md`) — the skeleton writes
   `- adds <key>` / `- holds <key>` / `- changes <key>` as the comparison says; add `- removes <key>: <why>` for a
   criterion the story takes away and `- rule "<old>" → "<new>"` for a renamed rule (the criteria under it follow it;
   a rule `## Changed expectations` quotes that the story no longer writes needs one). The test gate reads it (`spec-delta`): a change or removal of what holds needs the story's
-  `## Changed expectations` or an answered decision — where neither says it, ask (`## needs-human`)
+  `## Changed expectations` or an answered decision — where neither says it, ask (`needs_human:`). A task's delta
+  only moves criteria (`- moves <key>: <from> → <to>`, `- adds feature <name>`; from one context to another
+  `- moves <key>: <context>/<feature> → <context>/<feature>`, `- adds feature <context>/<name>`); the plan gate refuses any
+  other line
 - `## Changed tests` (only when the story contradicts an existing test): `| <path from the project root> | <backing line or decision id> |`
 - `## Files`: `- <path from the project root> — <changes|read>: <why>` (the path in backticks) — the next stages open these first
-- `## Glossary proposals`: `- <term>: <definition>` — the document gate checks each term landed in a glossary or is named open
-- `## needs-human` only to stop: `decision: <story>-<nn>`, with the record `<story>/decisions/<nn>.md` in the story's folder
+- `## Glossary proposals`: a table `| Term | Context | Definition |`, one row per term (`Context` empty for the story's own, else the context whose glossary takes it) — the document gate reads the term from its cell and checks it landed in a glossary or is named open
+{block_contract(stage)}
+- to stop: `needs_human:` names `<story>-<nn>`, the record `<story>/decisions/<nn>.md` in the story's folder
   (`id:`, `story:`, `stage: plan`, `asked:`; `## Question`, `## Options`, `## Recommendation`)
 - A citation is a path from the project root, `src/main/java/…/Thing.java:12`; a bare `Thing.java:12` resolves to nothing.
   A catalog node is cited by its path inside the catalog (`recipe/add-an-aggregate.md`), as the knowledge skill cites it —
@@ -87,6 +101,7 @@ plan — {folder}/plan.md (gate before the stage: story, epic, context map, deci
         return f"""{CONTRACT_HEAD}
 
 test — {folder}/tests.md (gate after the stage: tests-mapped, tests-exist, compiles, tests-red, levels, test-titles, tests-assert-then, invariants, invariant-breaks, files-listed)
+{block_contract(stage)}
 - the table, right after the marker `<!-- gate:tests -->`, one row per criterion (a criterion may have several rows):
   `| criterion | test |` then `| <key> | <selector> |`
   row pattern: {MAPPING_ROW.pattern!r}
@@ -98,14 +113,14 @@ test — {folder}/tests.md (gate after the stage: tests-mapped, tests-exist, com
   (`shows-empty-state` → "Shows empty state"); never the key itself in a name, display name or comment
 - `## Moved tests` (a spec test the story renamed, of a key it does not carry): `| <key> | <new selector> |` (`spec-tests`)
 - one process per test command; each selector is read from its report by name
-- red: every selector in the table fails before any production code — the gate writes `{evidence}/.tests-red`
+- red: every selector in the table fails before any production code — the gate appends to `{evidence}/{RED_LEDGER}`
   (`<selector>\t<sha256 of the test file>`); the build gate refuses a test changed after it was seen red (`red-proof`)
-- a round the judge sent back (`back: test`): a test you strengthen is already green and cannot be seen red — write its
+- a round sent here for a `weak-test`: a test you strengthen is already green and cannot be seen red — write its
   break, `{folder}/breaks/<fully.qualified.Class>--<method>.patch`, a `git apply` patch against the production code that
   turns it red; the gate applies it on a scratch copy (`break-proof`) and records the test's new version
-- `## Files`: every test file this stage wrote or changed, one per line, as a path from the project root —
-  `files-listed` compares it with the changed-files record; `factory-cli.py --files-skeleton <story> test`
-  writes it from the tree, and the invariant rows below: run it, add the rest
+- `## Files`: every file this stage wrote or changed, one per line, as a path from the project root — the pipeline's:
+  the gate adds what the changed-files record holds and the list does not, before `files-listed` checks;
+  `factory-cli.py --files-skeleton <story> test` writes it earlier, with the invariant rows below
 - `## Invariants`: `<!-- gate:invariants -->`, a row per plan rule `| <Element> | <n> | <rule> | <Class>#<method> |`:
   each its own test, not a criterion's (`invariants`), a green one its break (`invariant-breaks`)
 - `## Clauses` (contract 15): `<!-- gate:clauses -->`, per `Then`/`And` `| <key> | <n> | <clause> | <File>:<line> | <level> |`
@@ -117,67 +132,74 @@ test — {folder}/tests.md (gate after the stage: tests-mapped, tests-exist, com
         table, name = ("## Changed", stage_of(Role.BUILDS)) if stage == stage_of(Role.BUILDS) else ("## Moves", stage_of(Role.TIDIES))
         return f"""{CONTRACT_HEAD}
 
-{name} — {folder}/{stage_files()[stage]} (gate after the stage: tests-green, red-proof{', red-reproof' if stage == 'tidy' else ''}, files-listed, existing tests, architecture, format)
+{name} — {folder}/{stage_files()[stage]} (gate after the stage: tests-green, red-proof{', red-reproof' if stage == 'tidy' else ''}, files-listed, existing tests, architecture, lint, format)
+{block_contract(stage)}
 - `{table}`: `| File | Why |` — the first cell is a path from the project root, in backticks or bare; the other cells
-  are prose. `files-listed` refuses a file the pipeline recorded as changed that no row names; a listed file that did
-  not change is a note. A stage that changed no file needs no such section (tidy) — say so and why.
-  `factory-cli.py --files-skeleton <story> {stage}` writes the rows' first column from the tree (the file's
-  skeleton, or the missing rows): run it when the changes are done, fill in the rest
+  are prose. The rows' first column is the pipeline's: the gate adds a row for every file the pipeline recorded as
+  changed that no row names, before `files-listed` checks — never type the list, write the rest of each row; a
+  listed file that did not change is a note. A stage that changed no file needs no rows (tidy) — say so and why
 - a test file put back to the version the test stage saw red is a restoration, not a change to list
-- tests: every selector of the `gate:tests` table green, and its file's digest as `.tests-red` holds it (`red-proof`)
+- tests: every selector of the `gate:tests` table green, and its file's digest as `{RED_LEDGER}` holds it (`red-proof`)
 - {'`## Deviations from the plan`: `- <element>: <what differed and why>`, or nothing when the plan held. No `## Criteria` (the judge re-checks each one) and no `## Checks`: the gate\'s report is the evidence, and a stage edits no hand-over after the gate ran — the gate is the stage\'s test run' if stage == 'build' else '`## Left alone`: what you saw and did not change, and why. No `## Checks`: the gate\'s report is the evidence, and a stage edits no hand-over after the gate ran — the gate is the stage\'s test run'}
-- `## needs-human` only to stop, with `decision: <story>-<nn>` and the record beside the story (`stage: {name}`)
-- {'a test that cannot pass for a reason in its own code — a helper, a locator, a fixture — while what it asserts stays as it is: write `back: test` on a line of its own and say what is wrong; the round goes to the test stage, which repairs it and proves it with a break. A change to what a test asserts is still a question (`## needs-human`)' if stage == 'build' else 'the story\'s tests take moves that keep what each asserts — a copy lifted into the shared support, a page object instead of a raw locator, a name after its display name, a dead helper deleted —, each a row under `## Moves`; `red-reproof` runs every moved mapped test on the tree the test stage left and refuses one green there or not compiling. Never an assertion, an expected value, a selector or a scope: a defect in what a test asserts is a finding for the judge'}
+- to stop: `needs_human:` names `<story>-<nn>`, the record beside the story (`stage: {name}`)
+- {'a finding whose class the stage table sends to another stage (the brief\'s `## Where a finding goes`): `back: <class>` in the block, and what is wrong in the prose; a change to what a test asserts is a decision (`needs_human:`)' if stage == 'build' else 'the story\'s tests take moves that keep what each asserts — a copy lifted into the shared support, a page object instead of a raw locator, a name after its display name, a dead helper deleted —, each a row under `## Moves`; `red-reproof` runs every moved mapped test on the tree the test stage left and refuses one green there or not compiling. Never an assertion, an expected value, a selector or a scope: a defect in what a test asserts is a finding for the judge'}
 - no criterion key in code, a comment or a test name; no `TODO` for the criterion delivered"""
     if stage == stage_of(Role.JUDGES):
         return f"""{CONTRACT_HEAD}
 
 judge — {folder}/judge.md (the runner reads the verdict; the document gate reads `story-pass`)
-- `## Verdict`: `verdict: pass | changes-requested | story-conflict` — one line, exactly one of the three
+{block_contract(stage)}
+- `verdict:` in the block — exactly one of the three
   (pass: deliverable; changes-requested: back one round; story-conflict: a human, never build)
-- `back: test` under the verdict when a confirmed defect is in a test (it asserts less than its criterion): the round
-  goes to the test stage, then build; without it the round goes to build, which may not change a test
-- `## Perspectives covered`: `- <perspective>: reviews/<perspective>.md (<carrier>) | in-session — <why no file> | not covered — <why>`
+- `back:` in the block — the class of the confirmed defect whose stage comes first in the run order, where it is no
+  code defect (`weak-test`, `test-defect`); the stage table routes it, without it a `code-defect`
+- `## Perspectives covered`: `- <perspective>: reviews.md (<rule set>) | in-session — <why no report> | not covered — <why>`
 - `## Confirmed defects`: `| Perspective | File:line | Severity | In plain words | Defect | Fix |` — file as a path from
   the project root with its line; severity blocker | major | minor; only blocker and major prevent `pass`; `In plain
   words` is one short sentence a person understands at once, no code name or line ("the checkout controller checks
   the step twice"), `Defect` the reviewer's precise account
 - `## Considered and dropped`, `## Criteria re-checked`: `- <key>: met | met only nominally — <what the test does not assert>`
 - `## Previous round` in a repeat round: every defect the previous verdict confirmed — fixed (file:line) | withdrawn (why) | still open
-- a `story-conflict` names a decision record: `## needs-human` with `decision: <story>-<nn>`, the record's `stage:` is the one
+- a `story-conflict` names a decision record: `needs_human:` with `<story>-<nn>`, the record's `stage:` is the one
   that applies the answer (plan or test)"""
     if stage == stage_of(Role.DELIVERS):
         return f"""{CONTRACT_HEAD}
 
 document — {folder}/document.md (gate after the stage: story-pass, outcome, documented, glossary, architecture)
+{block_contract(stage)}
 - `## Glossary`: `| Term | Context | Added or changed | Definition source |` — the last cell names where the definition
   came from; a row without it is an unsourced claim
-- `## Documents updated`: `| File | What changed | Verified by |` — the first cell is a path from the project root that
-  exists; `Verified by` names the file read or the command run. Nothing updated: one row `| — | none | <what you read> |`
-  (`{'`, `'.join(sorted(n for n in NOTHING if n))}` read as no file). `document.md` itself is never listed
-- `## Not documented`: `- <thing>: <why, and what it waits for>` — one line each
-- every backticked path anywhere in the file resolves from the project root: `src/main/java/com/example/Thing.java:12`,
-  `{folder}/build.md:20`; a bare `Thing.java:12` or a package-relative `example/Thing.java` is refused (`documented`)
+- `documents:` in the block: each document updated as a path from the project root that exists — never a bare
+  `Thing.java` or a package-relative `example/Thing.java` (`documented`) — with the file read or the command run to
+  verify it; nothing updated: `none: <what you read>`. `document.md` itself is never listed
+- `undocumented:` in the block: each term left open with what it waits for
 - `## Paths`, when the pipeline wrote the file's skeleton (`factory-cli.py --document-skeleton <story>`): the story's
   changed files and the run's files in exactly that form — cite from there, do not retype
 - every term the plan proposed under `## Glossary proposals` is in a glossary now, or named as still open under
-  `## Not documented` (`glossary`). The skeleton pre-fills a `## Glossary` row per proposal — write the entry from it
+  `undocumented:` (`glossary`). The skeleton pre-fills a `## Glossary` row per proposal — write the entry from it
 {GLOSSARY_RULE}
-- `## needs-human` only to stop (`decision: <story>-<nn>`, record `stage: document`)"""
+- to stop: `needs_human:` names `<story>-<nn>`, record `stage: document`"""
     if stage == "review":
         return f"""{CONTRACT_HEAD}
 
-review — {folder}/reviews/<perspective>.md (one per perspective: {', '.join(BUILT_IN_PERSPECTIVES)} and the profile's
-`reviews:`; the document gate reads them as `reviews`)
-- written by the perspective's carrier — the review skill `review.<perspective>:` names, or `review-<perspective>` — in that
-  skill's report format: `## Findings` with `### must-fix`, `### should-fix`, `### nits`, each finding with the file and
-  line it stands on and a one-line fix; "nothing found" said plainly where that is the case
+review — {folder}/reviews/review.md (one review process per story), sifted into {folder}/{KEPT_FILE}
+(`story-gate.py --reviews --story <id>`, `review-anchors`)
+- written by the `review` skill with the project's rule sets loaded beside it — the skills plan, test, build and tidy
+  carry whose rules carry ids `{{#<skill>/<slug>}}`, a project's own as much as a published one, so what is checked is
+  what was loaded —, each as its rule index (`{evidence}/brief/rules/<rule set>.md`, written by the runner from the
+  skill as installed: one line per rule id, `applies_to:` at its top, a rule a check this project runs holds left out
+  and counted there; the skill itself opened only to understand one rule), in the review skill's report format, which
+  the gate reads as:
+{review_form()}
 - the reviewer reads the diff (`{evidence}/story.diff`), the story, plan.md, tests.md, build.md and the product and
   technical description; it opens a file only where the diff's context does not carry the question; it changes nothing
-- the judge converges from these files: it confirms each must-fix and should-fix in the code, drops what it cannot point at,
-  deduplicates across perspectives, and names the file it read per perspective under `## Perspectives covered`
-- a missing file is a note at the document gate (the judge ran that pass itself and says so); a file without a findings
-  section is refused"""
+- the gate keeps the findings that hold in {KEPT_FILE} — each with its rule set, the skill a `rule:<skill>/<slug>`
+  anchor names, `project` for the project's own rules — and journals every finding kept or dropped with its reason
+  (`signal reviews`); a report not in the form is refused and goes back to the reviewer once
+- tidy and the judge read {KEPT_FILE} alone: the judge confirms each kept finding in the code, drops what it cannot point
+  at, and names under `## Perspectives covered` what came of each pass
+- no report — none written, or refused twice — is a note at the document gate (the judge ran its passes itself and
+  says so)"""
     if stage == "glossary":
         return f"""{CONTRACT_HEAD}
 
@@ -190,11 +212,22 @@ glossary — how the document gate matches a proposed term (`glossary`), and the
     return None
 
 
+def block_contract(stage: str) -> str:
+    """The block the stage's hand-over begins with, as the stage table declares it — what the gate and the runner read of
+    the file, and nothing else."""
+    fields = carried(StageName(stage))
+    if not fields:
+        return "- no block: the factory reads nothing of this file"
+    return ("- the block, first in the file — front matter between two `---` lines; the factory reads these fields and no "
+            "prose, an absent field is empty, a field not listed is refused:\n"
+            + "\n".join(f"  - {FIELD_SAID[field]}" for field in fields))
+
+
 #: How `check_proposals_landed` finds a proposed term, said once for `--contract document` and `--contract glossary`.
 GLOSSARY_RULE = ("- a term is found in a glossary by any of its words: the term as written, the word before a parenthesis or "
                  "the word inside it (`Titel (title)` is found by `titel` or by `title`), case aside; the whole glossary "
-                 "file counts, a heading is the place to put it. A term not landed is named open under `## Not documented`, "
-                 "nowhere else — a pre-filled `## Glossary` row does not account for it")
+                 "file counts, a heading is the place to put it. A term not landed is named open in the block's "
+                 "`undocumented:`, nowhere else — a pre-filled `## Glossary` row does not account for it")
 
 
 #: The section each builder hand-over lists its files in, and the row shape the gate's `listed_files` reads.
@@ -214,56 +247,51 @@ FILES_SKELETONS = {
 
 
 def changed_for_skeleton(cwd: str, runs: str, story_id: str, stage: str) -> typing.Optional[typing.List[str]]:
-    """The files the stage has to list, from the same sources `files-listed` reads and no other: the stage's
-    changed-files record where the stage has ended; a shared builder's record, or its open window's tree against
-    the story's base, minus what the story's other hand-overs list (the gate checks their union).
-    `None` when nothing was observed — the list is then the stage's, as the gate's skip says."""
-    folder = evidence_dir(runs, story_id)
-    record = os.path.join(folder, f"changed-{stage}.txt")
-    if os.path.isfile(record) and not snapshot_reason(record):
-        return [line.split("\t", 1)[1] for line in read_text(record).splitlines() if "\t" in line]
-    # the gate checks the union of the three hand-overs against the builder's record: a file another
-    # hand-over lists is not this stage's to list (inside the open window only the earlier ones exist)
-    listed = set()
+    """The files the stage has to list — what `files-listed` reads and no other: the change of the window that answers
+    for the stage (`change_sets.stage_change`); a shared window's minus what the story's other hand-overs list (the
+    gate checks their union). `None` when nothing was observed — the list is then the stage's, as the gate's skip
+    says."""
+    found = stage_change(cwd, runs, story_id, stage)
+    if found.change is None:
+        return None
+    changed = [p.value for p in found.change.places()]
+    if found.window == stage:
+        return changed
+    # the gate checks the union of the hand-overs against the shared window's change: a file another hand-over lists
+    # is not this stage's to list (inside the open window only the earlier ones exist)
+    listed: typing.Set[str] = set()
     for name in FILES_SECTIONS:
         if name != stage:
             listed |= listed_files(os.path.join(runs, story_id, stage_files()[name])) or set()
-    not_listed = lambda path: path not in listed and not any(path.endswith("/" + n) for n in listed)
-    builder = os.path.join(folder, "changed-builder.txt")
-    if os.path.isfile(builder) and not snapshot_reason(builder):
-        return [path for path in (line.split("\t", 1)[1] for line in read_text(builder).splitlines() if "\t" in line)
-                if not_listed(path)]
-    base_file = os.path.join(folder, "base-tree")
-    if os.path.isfile(base_file):
-        base = read_text(base_file).strip()
-        now = git_tree(cwd) if base and base != "none" else None
-        rows = tree_changes(cwd, base, now, runs) if now else None
-        if rows is not None:
-            return [path for _kind, path in rows if not_listed(path)]
-    return None
+    return [path for path in changed if path not in listed and not any(path.endswith("/" + n) for n in listed)]
 
 
-def _files_skeleton(runs: str, story_id: str, stage: str, cwd: str = ".") -> int:
+def files_list(runs: str, story_id: str, stage: str, cwd: str = ".") -> int:
     """The stage's hand-over with its file list written by the pipeline: created with the stage's headings
-    when the file is missing, or the missing paths added to its list when the stage wrote the file first.
-    The stage fills in the why; it never types the list — the one refusal that cost the test stage a
-    gate run in the bench. Idempotent: a path already listed is not added twice."""
+    when the file is missing, or the missing paths added to its list when the stage wrote the file first —
+    the gate after a listing stage runs it before `files-listed`. The stage fills in the why; it never types
+    the list. A test file a later stage put back to its red version is left out: a restoration, not a change.
+    Idempotent: a path already listed is not added twice."""
     if stage not in FILES_SECTIONS:
         print(f"factory: --files-skeleton takes {', '.join(FILES_SECTIONS)}, not {stage!r}", file=sys.stderr)
         return 2
     changed = changed_for_skeleton(cwd, runs, story_id, stage)
     if changed is None:
-        print(f"factory: nothing observed — no changed-files record and no base tree for {story_id}; the {stage} "
+        print(f"factory: nothing observed — no observation of the {stage} window of {story_id}; the {stage} "
               f"stage lists its files itself", file=sys.stderr)
         return 1
+    if stage != stage_of(Role.TESTS):
+        # a test file put back to the version the test stage saw red is a restoration, not this stage's change
+        red = proven_digests(red_record(runs, story_id))
+        changed = [path for path in changed if not (red and os.path.isfile(os.path.join(cwd, path))
+                                                    and file_digest(os.path.join(cwd, path)) in red)]
     heading, header, row = FILES_SECTIONS[stage]
     folder = os.path.join(runs, story_id)
     target = os.path.join(folder, stage_files()[stage])
     os.makedirs(folder, exist_ok=True)
     if not os.path.isfile(target):
         rows = "\n".join(row.format(path=path) for path in changed)
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write(FILES_SKELETONS[stage].format(story=story_id, rows=rows))
+        write_utf8(target, skeleton_head(runs, story_id, stage) + FILES_SKELETONS[stage].format(story=story_id, rows=rows))
         print(f"factory: {runs}/{story_id}/{stage_files()[stage]} — the skeleton with {len(changed)} path(s) under `{heading}`")
         return 0
     already = listed_files(target) or set()
@@ -284,8 +312,7 @@ def _files_skeleton(runs: str, story_id: str, stage: str, cwd: str = ".") -> int
         if header and not any(line.lstrip().startswith("|") for line in body):
             body += header.split("\n")
         lines = lines[:start + 1] + body + addition + [""] + lines[end:]
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines).rstrip("\n") + "\n")
+    write_utf8(target, "\n".join(lines).rstrip("\n") + "\n")
     print(f"factory: {runs}/{story_id}/{stage_files()[stage]} — {len(missing)} path(s) added under `{heading}`")
     return 0
 
@@ -293,7 +320,7 @@ def _files_skeleton(runs: str, story_id: str, stage: str, cwd: str = ".") -> int
 def files_skeleton(runs: str, story_id: str, stage: str, cwd: str = ".") -> int:
     """The stage's file list (below), and at the test stage the `gate:invariants` table with one row per rule the
     plan names — element, number, the rule's text — so the stage fills in only each row's test."""
-    code = _files_skeleton(runs, story_id, stage, cwd)
+    code = files_list(runs, story_id, stage, cwd)
     if code == 0 and stage == stage_of(Role.TESTS):
         invariants_skeleton(runs, story_id)
         clauses_skeleton(runs, story_id, cwd)
@@ -331,31 +358,30 @@ def clauses_skeleton(runs: str, story_id: str, cwd: str = ".") -> None:
             end -= 1
         lines = lines[:end] + rows + lines[end:]
         text = "\n".join(lines).rstrip("\n") + "\n"
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    write_utf8(target, text)
     print(f"factory: {runs}/{story_id}/tests.md — {len(rows)} clause row(s) under `## Clauses`; fill in each "
           "`<File>:<line>` and level (unit, port, adapter, e2e)")
 
 
 def invariants_skeleton(runs: str, story_id: str) -> None:
     """tests.md's `## Invariants` table from plan.md's `## Invariants`: one row per rule, the test cell empty for the
-    stage to fill; rows already there are kept, missing ones added. Nothing when the plan names no rule."""
+    stage to fill; rows already there are kept, missing ones added. A row the plan no longer holds — its element's line
+    now says `none`, or the element has fewer rules than the row names — is dropped: a plan changed after the table was
+    written leaves no row the gate refuses. Nothing added when the plan names no rule."""
     plan_path, target = os.path.join(runs, story_id, "plan.md"), os.path.join(runs, story_id, "tests.md")
     if not os.path.isfile(plan_path) or not os.path.isfile(target):
         return
     named = plan_invariants(read_text(plan_path)) or {}
     wanted = [(element, n, rule) for element, rules in named.items() for n, rule in enumerate(rules, 1)]
-    if not wanted:
-        return
-    text = read_text(target)
+    text, dropped = without_stale_rows(read_text(target), named)
     present = {(e, n) for e, numbers, _sel in (read_invariant_rows(text) or []) for n in numbers}
     rows = [f"| {e} | {n} | {rule.replace('|', '/')} | |" for e, n, rule in wanted if (e, n) not in present]
-    if not rows:
+    if not rows and not dropped:
         return
-    if INVARIANTS_MARKER not in text:
+    if rows and INVARIANTS_MARKER not in text:
         text = text.rstrip("\n") + "\n\n## Invariants\n" + INVARIANTS_MARKER + \
             "\n| element | rule | invariant | test |\n| --- | --- | --- | --- |\n" + "\n".join(rows) + "\n"
-    else:
+    elif rows:
         lines = text.splitlines()
         at = next(i for i, line in enumerate(lines) if INVARIANTS_MARKER in line)
         end = next((i for i in range(at + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
@@ -363,19 +389,56 @@ def invariants_skeleton(runs: str, story_id: str) -> None:
             end -= 1
         lines = lines[:end] + rows + lines[end:]
         text = "\n".join(lines).rstrip("\n") + "\n"
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    print(f"factory: {runs}/{story_id}/tests.md — {len(rows)} invariant row(s) under `## Invariants`; fill in each test")
+    write_utf8(target, text)
+    if dropped:
+        print(f"factory: {runs}/{story_id}/tests.md — {dropped} invariant row(s) the plan no longer holds dropped")
+    if rows:
+        print(f"factory: {runs}/{story_id}/tests.md — {len(rows)} invariant row(s) under `## Invariants`; fill in each test")
 
 
-PLAN_SKELETON = ("# Plan — {story} · source: {source}\n\n## Context\n\n## Changes\n| Element | Kind | Location | New or changed | Evidence |\n"
-                 "| --- | --- | --- | --- | --- |\n\n## Acceptance criteria\n{rows}\n\n## Spec delta\n{delta}\n\n## Invariants\n\n## Files\n\n## Glossary proposals\n\n"
+def without_stale_rows(text: str, named: typing.Dict[str, typing.List[str]]) -> typing.Tuple[str, int]:
+    """<text> without the `gate:invariants` rows the plan's <named> no longer holds — an element whose line says
+    `none`, a row whose every rule number is past the element's rules —, and how many were dropped. An element the plan
+    does not name at all is the stage's to answer, and its row stays."""
+    if not read_invariant_rows(text):
+        return text, 0
+    lines = text.splitlines()
+    at = next(i for i, line in enumerate(lines) if INVARIANTS_MARKER in line)
+    kept, dropped = lines[:at + 1], 0
+    for i in range(at + 1, len(lines)):
+        line = lines[i]
+        if line.strip().startswith("##"):
+            kept += lines[i:]
+            break
+        found = read_invariant_rows(INVARIANTS_MARKER + "\n" + line) or []
+        if found:
+            element, numbers, _selector = found[0]
+            rules = named.get(element)
+            if rules is not None and (not rules or (numbers and all(n > len(rules) for n in numbers))):
+                dropped += 1
+                continue
+        kept.append(line)
+    if not dropped:
+        return text, 0
+    return "\n".join(kept).rstrip("\n") + "\n", dropped
+
+
+PLAN_SKELETON = ("# Plan — {story} · source: {source}\n\n## Context\n{facts}\n## Changes\n| Element | Kind | Location | New or changed | Evidence |\n"
+                 "| --- | --- | --- | --- | --- |\n\n## Acceptance criteria\n{rows}\n\n## Spec delta\n{delta}\n\n## Invariants\n\n## Files\n\n## Glossary proposals\n| Term | Context | Definition |\n|---|---|---|\n\n"
                  "## Open assumptions\n")
 
 
-#: A task's plan (WP-106): what changes in the code and where — no criteria, no levels, no spec delta.
-TASK_PLAN_SKELETON = ("# Plan — {story} · source: {source}\n\n## Context\n\n## Changes\n| Element | Kind | Location | New or changed | Evidence |\n"
-                      "| --- | --- | --- | --- | --- |\n\n## Invariants\n\n## Files\n\n## Open assumptions\n")
+#: A task's plan (WP-106): what changes in the code and where — no criteria, no levels; a spec delta only of criteria
+#: moved between features, where the task regroups its context by feature.
+TASK_PLAN_SKELETON = ("# Plan — {story} · source: {source}\n\n## Context\n{facts}\n## Changes\n| Element | Kind | Location | New or changed | Evidence |\n"
+                      "| --- | --- | --- | --- | --- |\n\n## Spec delta\n\n## Invariants\n\n## Files\n\n## Glossary proposals\n| Term | Context | Definition |\n|---|---|---|\n\n"
+                      "## Open assumptions\n")
+
+
+def facts_block(cwd: str, front: typing.Mapping[str, typing.Any]) -> str:
+    """The facts the project's files state for this story's plan, one `- ` line each — the plan gate holds them."""
+    facts = rendered_facts(cwd, read_profile(resolve_profile(None, cwd)), str(front.get("context") or "").strip())
+    return "".join(f"- {fact}\n" for fact in facts)
 
 
 def source_word(story_path: str) -> str:
@@ -400,9 +463,10 @@ def plan_skeleton(runs: str, story_id: str, cwd: str = ".") -> int:
         return 1
     if story_kind(read_front_matter(story_path)[0]) == "task":
         os.makedirs(folder, exist_ok=True)
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write(TASK_PLAN_SKELETON.format(story=story_id, source=source_word(story_path)))
-        print(f"factory: {runs}/{story_id}/plan.md — a task's skeleton: no criteria, no spec delta")
+        write_utf8(target, skeleton_head(runs, story_id, stage_of(Role.PLANS))
+                     + TASK_PLAN_SKELETON.format(story=story_id, source=source_word(story_path),
+                                                 facts=facts_block(cwd, read_front_matter(story_path)[0])))
+        print(f"factory: {runs}/{story_id}/plan.md — a task's skeleton: no criteria; a spec delta only of moves")
         return 0
     rows = "\n".join(f"- {key}  →  level: " for key, _text in criteria)
     # The spec delta as far as it follows from the story and the spec: added, held, changed by key. A removal and
@@ -417,8 +481,9 @@ def plan_skeleton(runs: str, story_id: str, cwd: str = ".") -> int:
     if target_spec and not journeys_hold(front):
         delta = "\n".join([line for line in (delta,) if line] + placement_lines(story, held, feature, features))
     os.makedirs(folder, exist_ok=True)
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write(PLAN_SKELETON.format(story=story_id, rows=rows, delta=delta, source=source_word(story_path)))
+    write_utf8(target, skeleton_head(runs, story_id, stage_of(Role.PLANS))
+                 + PLAN_SKELETON.format(story=story_id, rows=rows, delta=delta, source=source_word(story_path),
+                                      facts=facts_block(cwd, front)))
     print(f"factory: {runs}/{story_id}/plan.md — the skeleton with {len(criteria)} criterion key(s) under `## Acceptance criteria`")
     return 0
 
@@ -432,13 +497,9 @@ def document_skeleton(runs: str, story_id: str, cwd: str = ".") -> int:
     target = os.path.join(folder, "document.md")
     if os.path.isfile(target):
         return 0
-    paths = []
-    record = os.path.join(evidence_dir(runs, story_id), "changed.txt")
-    if os.path.isfile(record):
-        for line in read_text(record).splitlines():
-            parts = line.split("\t", 1)
-            if len(parts) == 2 and parts[0] in ("added", "modified") and os.path.isfile(os.path.join(cwd, parts[1])):
-                paths.append(parts[1])
+    found = story_change(cwd, runs, story_id)
+    paths = [p.value for p in found.change.present() if os.path.isfile(os.path.join(cwd, p.value))] \
+        if found.change is not None else []
     for name in stage_order():
         run_file = os.path.join(folder, stage_files()[name])
         if os.path.isfile(run_file):
@@ -455,17 +516,14 @@ def document_skeleton(runs: str, story_id: str, cwd: str = ".") -> int:
             context = str(read_front_matter(story_path)[0].get("context", "")).strip()
         except GateError:
             pass
-        for term in plan_proposals(read_text(plan_file)):
-            glossary_rows += f"| {term} | {context} | added | `{runs}/{story_id}/plan.md` `## Glossary proposals` |\n"
+        for proposal in plan_proposals(read_text(plan_file), contract_of(read_profile(resolve_profile(None, cwd)))).proposals:
+            glossary_rows += f"| {proposal.term} | {proposal.context or context} | added | `{runs}/{story_id}/plan.md` `## Glossary proposals` |\n"
     os.makedirs(folder, exist_ok=True)
-    with open(target, "w", encoding="utf-8") as handle:
-        handle.write(f"# Document — {story_id}\n\n## Glossary\n| Term | Context | Added or changed | Definition source |\n"
-                     f"|---|---|---|---|\n{glossary_rows}\n## Documents updated\n| File | What changed | Verified by |\n|---|---|---|\n\n"
-                     "## Not documented\n\n## Paths\n"
-                     "The files this story changed and the run's files, as they resolve from the project root — cite them in "
-                     "exactly this form (with `:<line>` where a line matters); the pipeline wrote this list, leave it in place.\n")
-        for path in paths:
-            handle.write(f"- `{path}`\n")
+    write_utf8(target, skeleton_head(runs, story_id, stage_of(Role.DELIVERS)) + f"# Document — {story_id}\n\n## Glossary\n| Term | Context | Added or changed | Definition source |\n"
+               f"|---|---|---|---|\n{glossary_rows}\n## Paths\n"
+               "The files this story changed and the run's files, as they resolve from the project root — cite them in "
+               "exactly this form (with `:<line>` where a line matters); the pipeline wrote this list, leave it in place.\n"
+               + "".join(f"- `{path}`\n" for path in paths))
     terms = glossary_rows.count("\n")
     print(f"factory: {runs}/{story_id}/document.md — the skeleton with {len(paths)} path(s) under `## Paths`"
           + (f" and {terms} proposed term(s) under `## Glossary`" if terms else ""))

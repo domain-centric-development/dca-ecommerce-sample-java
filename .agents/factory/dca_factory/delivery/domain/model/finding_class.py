@@ -12,7 +12,10 @@ from ....building_blocks import Value
 from .story_words import Detail
 
 
-def written(cls: typing.Any, word: Detail) -> typing.Any:
+Member = typing.TypeVar("Member", bound=enum.Enum)
+
+
+def written(cls: typing.Type[Member], word: Detail) -> typing.Optional[Member]:
     """The member a cell names, case and back ticks aside — None for a word outside the list."""
     said = word.value.strip().strip("`").strip().lower()
     return next((member for member in cls if member.value == said), None)
@@ -48,6 +51,9 @@ class FindingType(enum.Enum):
     DUPLICATION = "duplication"
     NAMING = "naming"
     DEAD_CODE = "dead-code"
+    #: a retry, a tolerance, a special case, a skip, a wider pattern, a fallback, a sleep or a swallowed error that
+    #: makes a failure go away and leaves its cause where it was
+    SYMPTOM_FIX = "symptom-fix"
     COMMENT = "comment"
     #: a test, a scenario and a criterion that do not lead to one another — a test title no scenario has, a scenario
     #: no test proves

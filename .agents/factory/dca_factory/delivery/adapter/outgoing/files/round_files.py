@@ -10,13 +10,15 @@ import time
 import typing
 
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
+from .hand_over_files import prose_of
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir
 from ....domain.model.refusal_history import FreshRestart, GateRefusal, RefusalHistory
 from ....domain.model.stage import StageName
 from ....domain.model.story_words import Selector
 from ....domain.model.verdict import CheckName
 from .journal_files import journal_events
-from .run_marks import last_ended
+from .change_sets import answering_window, read_view
 
 #: The round record, beside the round counter in the story's evidence.
 ROUNDS_RECORD = "rounds.md"
@@ -49,25 +51,24 @@ def refusal_history(runs: str, story_id: str) -> RefusalHistory:
 
 
 def account(hand_over: str) -> str:
-    """The one line a hand-over gives of itself: its first line of prose — no heading, table, list, field or fence."""
+    """The one line a hand-over gives of itself, to a person: the first line of its prose after its block — no heading,
+    table, list or fence."""
     if not os.path.isfile(hand_over):
         return ""
-    for line in read_text(hand_over).splitlines():
+    for line in prose_of(read_text(hand_over)).splitlines():
         text = line.strip()
-        if not text or text.startswith(("#", "|", "-", "*", "```", ">", "<!--")) or text.lower().startswith("brief:"):
+        if not text or text.startswith(("#", "|", "-", "*", "```", ">", "<!--")):
             continue
         return text[:200]
     return ""
 
 
 def changed_by(runs: str, story_id: str, stage: str) -> typing.List[str]:
-    """The files the stage's window changed, from its changed-files record — the shared builder's where it ran last."""
-    folder = evidence_dir(runs, story_id)
-    name = "builder" if last_ended(runs, story_id, (stage, "builder")) == "builder" else stage
-    record = os.path.join(folder, f"changed-{name}.txt")
-    if not os.path.isfile(record):
-        return []
-    return [line.split("\t", 1)[1].strip() for line in read_text(record).splitlines() if "\t" in line]
+    """The files the stage changed, as the record of the window that answers for it holds them — the view
+    `change_sets` wrote at that window's end."""
+    window = answering_window(runs, story_id, stage)
+    change = read_view(os.path.join(evidence_dir(runs, story_id), f"changed-{window}.txt"))
+    return [p.value for p in change.places()] if change is not None else []
 
 
 def record_round(runs: str, story_id: str, stage: str, hand_over: str) -> None:
@@ -86,8 +87,7 @@ def record_round(runs: str, story_id: str, stage: str, hand_over: str) -> None:
     said = account(hand_over) or "—"
     lines.append(f"- round {rounds + 1} · {stage} · failed: {checks} · tests: {tests} · changed: {shown} · said: {said}")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write("\n".join(lines) + "\n")
+    write_utf8(path, "\n".join(lines) + "\n")
 
 
 def mark_fresh(runs: str, story_id: str, stage: str, hand_over: str) -> None:
@@ -95,8 +95,7 @@ def mark_fresh(runs: str, story_id: str, stage: str, hand_over: str) -> None:
     `attempts/`, so the stage reads the story, the plan, the gate's report and the round record instead."""
     folder = evidence_dir(runs, story_id)
     os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, FRESH_MARK), "w", encoding="utf-8") as handle:
-        handle.write(stage + "\n")
+    write_utf8(os.path.join(folder, FRESH_MARK), stage + "\n")
     if os.path.isfile(hand_over):
         aside = os.path.join(folder, ATTEMPTS)
         os.makedirs(aside, exist_ok=True)

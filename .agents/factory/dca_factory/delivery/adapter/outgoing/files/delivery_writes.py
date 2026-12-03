@@ -4,19 +4,24 @@ into the story, the spec merged, the findings kept, the story's commit on the ma
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import glob
 import os
 import re
-import subprocess
 import time
 import typing
 
+from .....sharedkernel.adapter.outgoing.platform.files import write_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import relative
+from .....sharedkernel.adapter.outgoing.platform.processes import run
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_front_matter, read_text
+from .....sharedkernel.adapter.outgoing.markdown.sections import section_of
 from .....sharedkernel.adapter.outgoing.profile.profile_files import (
-    FLAKY_FINDINGS, JOURNAL, evidence_dir, evidence_rel, factory_home, place, places_in, shown)
+    FLAKY_FINDINGS, JOURNAL, RUNNING_JOURNAL, evidence_dir, evidence_rel, factory_home, place, places_in, shown)
 from .....spec.api import (
-    derived, lint_context, merge, merge_context, read_delta, read_spec, render_spec, scenarios_path, story_entries)
+    cross_moves, derived, lint_context, merge, merge_context, move_across, read_context, read_delta, read_spec,
+    regroup_context, render_spec, scenarios_path, story_entries)
 from ....domain.model.backlog_facts import DONE_ROW, OPEN_ROW
 from ....domain.model.story import Delivery, StoryId
 from ....domain.model.story_state import Detail
@@ -27,18 +32,22 @@ from ..claims.remote_claims import PUBLISHED
 from .guarded_files import announced_changes
 from ..git.integration import integration_target
 from ..git.repository import git, git_identity
+from ..git.main_line import main_line_lock
+from ....application.shared.main_line_lock import MainLineHeld
 from ..spec.story_spec_files import moved_tests, story_spec
 from .decision_record_files import ACCEPTANCE_KIND, acceptance_mode, acceptance_records, decisions_store
 from .judge_record import record_outcomes
 from .findings_files import (
-    PLAIN_COLUMN, append_finding_rows, confirmed_defects, findings_cells, findings_path, open_findings,
+    PLAIN_COLUMN, append_finding_rows, confirmed_defects, finding_records, findings_path, FindingsRow, widen_findings,
     project_findings_head, project_findings_path, record_findings)
-from .journal_files import flaky_tests
+from .journal_files import delivered_by_journal, flaky_tests, fold_journal, parse_events
 from .kept_files import RED_TREE, TESTS_BASELINE
 from .run_marks import write_mark
 from .snapshots import git_tree
 from ..git.checkout import Checkouts
 from .stage_evidence_files import closed_rows, closes_of
+from .review_files import review_risk
+from ....domain.model.story_review import StoryRisk
 from .story_layout import journeys_hold, story_digest, story_folder, story_kind
 from .test_files import locate_tests, read_mapping
 from ....domain.model.verdict import CheckName, Finding, FindingState, Said
@@ -46,25 +55,51 @@ from ....domain.model.verdict import CheckName, Finding, FindingState, Said
 Front = typing.Mapping[str, typing.Any]
 
 
-def close_findings(result: typing.Any, front: Front) -> None:
-    """At a task's delivery: the rows it names under `closes:` set to `done` in their findings.md."""
+#: The plan's section of the rows a task leaves open: correcting them would change a word an actor sees, so each is a
+#: story's, never a task's.
+LEFT_OPEN = "rows left open"
+#: A finding row as a line of that section names it: `<story>#<n>`.
+ROW_NAMED = re.compile(r"([A-Za-z0-9][\w.-]*#\d+)")
+
+
+def rows_left_open(runs: str, story_id: str) -> typing.FrozenSet[str]:
+    """The rows the task's plan names under `## Rows left open`, the first row of each list item or table row."""
+    path = os.path.join(runs, story_id, "plan.md")
+    if not os.path.isfile(path):
+        return frozenset()
+    found = set()
+    for line in section_of(read_text(path), LEFT_OPEN) or []:
+        named = ROW_NAMED.search(line) if line.strip().startswith(("-", "*", "|")) else None
+        if named:
+            found.add(named.group(1))
+    return frozenset(found)
+
+
+def close_findings(result: typing.Any, front: Front, left_open: typing.FrozenSet[str] = frozenset()) -> None:
+    """At a task's delivery: the rows it names under `closes:` set to `done` in their findings.md — a row the plan
+    found fixed already among them, since the task delivers it fixed; a row the plan leaves open (`left_open`) stays
+    open, for the story it becomes."""
     closed: typing.List[str] = []
+    kept_open = [row_id for row_id in closes_of(front) if row_id in left_open]
     for row_id in closes_of(front):
-        path, row = closed_rows(row_id)
-        if not path or row is None or row[6] != OPEN_ROW.value:
+        if row_id in left_open:
             continue
-        lines = read_text(path).splitlines()
+        path, row = closed_rows(row_id)
+        if not path or row is None or row.status != OPEN_ROW.value:
+            continue
+        lines = widen_findings(read_text(path)).splitlines()   # one table in today's shape
         for index, line in enumerate(lines):
-            cells = findings_cells(line)
-            if cells and cells[0] == row[0]:
-                cells[9 if len(cells) == 13 else -1] = DONE_ROW.value
-                lines[index] = "| " + " | ".join(cells) + " |"
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write("\n".join(lines) + "\n")
+            found = FindingsRow.of_line(line)
+            if found is not None and found.n == row.n:
+                lines[index] = dataclasses.replace(found, status=DONE_ROW.value).line()
+        write_utf8(path, "\n".join(lines) + "\n")
         result.written.append(path)
         closed.append(row_id)
     if closed:
         result.ok("findings", f"closed {', '.join(closed)} — set to done in their findings.md")
+    if kept_open:
+        result.note("findings", f"left open {', '.join(kept_open)} — the plan's `## Rows left open`: correcting them "
+                                f"changes what an actor sees, a story's")
 
 
 def record_red_tree(result: typing.Any, cwd: str, runs: str, story_id: str,
@@ -94,7 +129,7 @@ def record_tests_baseline(cwd: str, runs: str, story_id: str, checkouts: typing.
     write_mark(runs, story_id, TESTS_BASELINE, "\n".join(blobs))
 
 
-def acceptance_applies(cwd: str, runs: str, story_id: str, profile: Front) -> bool:
+def acceptance_applies(cwd: str, runs: str, story_id: str, profile: Front, story_path: str = "") -> bool:
     """Whether this story waits for a human before it is delivered (`AcceptanceMode.asks`)."""
     mode = AcceptanceMode(acceptance_mode(profile))
     browser = str(profile.get("browser", "none")).strip().lower() not in ("", "none")
@@ -103,7 +138,8 @@ def acceptance_applies(cwd: str, runs: str, story_id: str, profile: Front) -> bo
         with contextlib.suppress(GateError):
             located = locate_tests(cwd, read_mapping(runs, story_id)[1])[0]
             end_user = any(command_for(profile, path)[0] == "e2eTest" for path in located.values())
-    return mode.asks(Viewing(browser, end_user, bool(announced_changes(runs, story_id))))
+    risk = review_risk(story_path) if story_path else StoryRisk.UNPLACED
+    return mode.asks(Viewing(browser, end_user, bool(announced_changes(runs, story_id)), risk))
 
 
 def record_flaky_findings(result: typing.Any, story_path: str, story_id: str, front: Front, runs: str) -> None:
@@ -122,9 +158,8 @@ def record_flaky_findings(result: typing.Any, story_path: str, story_id: str, fr
                 others.setdefault(Detail(test), []).append(StoryId(other))
     open_rows: typing.Set[str] = set()
     with contextlib.suppress(GateError, OSError):
-        open_rows = {where for _s, where, _sev, _d, perspective, _f, _p in open_findings(place("epics"))
-                     if perspective == "flaky"}
-    added = [("flaky", f.test.value, "minor", f.defect.value, f.fix.value, f.plain.value)
+        open_rows = {r["where"] for r in finding_records(place("epics")) if r["perspective"] == "flaky"}
+    added = [FindingsRow("", "flaky", f.test.value, "minor", f.defect.value, f.fix.value, "", f.plain.value, "")
              for f in FlakyFinding.of(StoryId(story_id), frozenset(Detail(t) for t in mine),
                                      {t: tuple(s) for t, s in others.items()},
                                      frozenset(Detail(w) for w in open_rows))]
@@ -133,7 +168,7 @@ def record_flaky_findings(result: typing.Any, story_path: str, story_id: str, fr
         append_finding_rows(path, project_findings_head(FLAKY_FINDINGS), added)
         result.written.append(path)
         result.ok("findings", f"{len(added)} flaky test(s) noted in two stories kept as a finding in "
-                              f"{shown(path)}: {', '.join(r[1] for r in added)}")
+                              f"{shown(path)}: {', '.join(r.where for r in added)}")
 
 
 def take_into_home(result: typing.Any, cwd: str, story_id: str, runs: str) -> bool:
@@ -147,17 +182,16 @@ def take_into_home(result: typing.Any, cwd: str, story_id: str, runs: str) -> bo
                                 f"{target} — switch back, then `factory.sh run --story {story_id} --from integrate`")
         return False
     head = git(cwd, "rev-parse", "HEAD")[1].strip()
-    done = subprocess.run(["git", "merge", "--ff-only", "--quiet", head], cwd=home, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace")
-    if done.returncode != 0 and git(home, "merge-base", "--is-ancestor", "HEAD", head)[0] != 0:
+    done = run(["git", "merge", "--ff-only", "--quiet", head], home)
+    if done.code != 0 and git(home, "merge-base", "--is-ancestor", "HEAD", head)[0] != 0:
         # The main line moved between the merge and here — a person's commit, another story integrated: the
         # integrate step merges it again and holds the story to the gate once more, as for a target moved earlier.
         result.fail("moved", f"{target} moved on while the story was held to the gate — the integrate step merges "
                              f"again")
         return False
-    if done.returncode != 0:
+    if done.code != 0:
         result.fail("checkout", f"the main checkout could not take the story's commit: "
-                                f"{(done.stderr or done.stdout).strip().splitlines()[0] if (done.stderr or done.stdout).strip() else 'git refused'}"
+                                f"{(done.err or done.out).strip().splitlines()[0] if (done.err or done.out).strip() else 'git refused'}"
                                 f" — commit or stash what is in the way there, then "
                                 f"`factory.sh run --story {story_id} --from integrate`")
         return False
@@ -167,10 +201,14 @@ def take_into_home(result: typing.Any, cwd: str, story_id: str, runs: str) -> bo
 
 def story_journals(home: str) -> typing.List[str]:
     """The story journals a commit takes along — every one git does not ignore (WP-150: the journal is the record,
-    committed): what a delivery and a request wrote into them goes with what they wrote."""
+    committed): what a delivery and a request wrote into them goes with what they wrote. A delivered story's running
+    journal is folded first; a story not delivered keeps its running journal out of every commit."""
     found: typing.List[str] = []
+    for running in glob.glob(os.path.join(home, evidence_rel(), "*", RUNNING_JOURNAL)):
+        if delivered_by_journal(parse_events(running)):
+            fold_journal(os.path.dirname(running))      # delivered on another way than this commit: its record now
     for journal in sorted(glob.glob(os.path.join(home, evidence_rel(), "*", JOURNAL))):
-        rel = os.path.relpath(journal, home).replace("\\", "/")
+        rel = relative(journal, home)
         if git(home, "check-ignore", "-q", "--", rel)[0] != 0:
             found.append(rel)
     return found
@@ -184,25 +222,71 @@ def commit_delivery(result: typing.Any, home: str, story_id: str, front: Front,
     events first: the commit carries the story's whole record, and nothing of the delivery is written after it."""
     if close:
         close()
+    # the story's running journal becomes its committed record in this commit, never before (WP-243 #8)
+    fold_journal(os.path.join(home, evidence_rel(), story_id))
     paths: typing.List[str] = []
     for path in dict.fromkeys(result.written):
-        rel = os.path.relpath(os.path.abspath(path), home).replace("\\", "/")
+        rel = relative(os.path.abspath(path), home)
         if not rel.startswith("../") and (os.path.exists(os.path.join(home, rel)) or git(home, "ls-files", "--", rel)[1]):
             paths.append(rel)
     paths += story_journals(home)
     if not paths:
         return
-    git(home, "add", "-A", "--", *paths)
-    if git(home, "diff", "--cached", "--quiet", "HEAD", "--", *paths)[0] == 0:
-        return
     scope = re.sub(r"[^a-z0-9]+", "-", str(front.get("context", "")).lower()).strip("-") or "story"
-    done = git(home, *git_identity(home), "commit", "--no-verify", "--quiet", "-m",
-               f"chore({scope}): deliver {story_id}\n\nStory: {story_id}\n", "--", *paths)
+    try:
+        # under the main line's lock — integrate holds it already, and takes it again at no cost
+        with main_line_lock(home, f"the delivery of {story_id}").held():
+            git(home, "add", "-A", "--", *paths)
+            if git(home, "diff", "--cached", "--quiet", "HEAD", "--", *paths)[0] == 0:
+                return
+            done = git(home, *git_identity(home), "commit", "--no-verify", "--quiet", "-m",
+                       f"chore({scope}): deliver {story_id}\n\nStory: {story_id}\n", "--", *paths)
+    except MainLineHeld as held:
+        done = (1, str(held))
     if done[0] != 0:
         result.fail("committed", f"the delivery's files could not be committed on the main line: {done[1][:300]} — "
                                  f"commit {', '.join(paths)} by hand")
         return
     result.ok("committed", f"the delivery's files committed on the main line: {', '.join(paths)}")
+
+
+def write_context(result: typing.Any, context: str, target: str, merged: typing.Dict[str, typing.List[typing.Any]],
+                  journey: bool = False) -> typing.Optional[typing.List[str]]:
+    """The context's files as <merged> says ({feature: [entry]}), checked first — a delivery never leaves the spec
+    malformed; a feature file left without a criterion goes. The files written as shown, None where the check
+    refused and nothing was written."""
+    if not journey:
+        # The spec as it will stand, checked before a line is written: a delivery never leaves it malformed.
+        texts = {name: render_spec(read_spec(scenarios_path(context, name))[0], entries,
+                                   f"{context} — {name}" if name else context)
+                 for name, entries in merged.items() if entries or not name}
+        problems = lint_context(context, texts)
+        if problems:
+            result.fail("spec", f"the spec after this story would not hold its shape: {'; '.join(problems[:6])}"
+                                + (" …" if len(problems) > 6 else "") + " — nothing written")
+            return None
+    written: typing.List[str] = []
+    for name, entries in sorted(merged.items()):
+        path = target if journey else scenarios_path(context, name)
+        if not entries and name:
+            if os.path.isfile(path):
+                os.remove(path)
+                with contextlib.suppress(OSError):
+                    os.rmdir(os.path.dirname(path))
+                written.append(f"{shown(path)} (gone — no criterion left)")
+                result.written.append(path)
+            continue
+        if not entries and not os.path.isfile(path):
+            continue
+        preamble = read_spec(path)[0]
+        title = "Journeys" if journey else f"{context} — {name}" if name else context or "Spec"
+        text = render_spec(preamble, entries, title)
+        if not os.path.isfile(path) or read_text(path) != text:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_utf8(path, text)
+            written.append(shown(path))
+            result.written.append(path)
+    return written
 
 
 def merge_spec(result: typing.Any, story_path: str, story_id: str, front: Front, runs: str) -> typing.Optional[bool]:
@@ -231,43 +315,44 @@ def merge_spec(result: typing.Any, story_path: str, story_id: str, front: Front,
         for item in entries:
             if item["key"] in tests and item["key"] not in {s["key"] for s in story}:
                 item["tests"] = tests[item["key"]]
-    if not journey:
-        # The spec as it will stand, checked before a line is written: a delivery never leaves it malformed.
-        texts = {name: render_spec(read_spec(scenarios_path(context, name))[0], entries,
-                                   f"{context} — {name}" if name else context)
-                 for name, entries in merged.items() if entries or not name}
-        problems = lint_context(context, texts)
-        if problems:
-            result.fail("spec", f"the spec after this story would not hold its shape: {'; '.join(problems[:6])}"
-                                + (" …" if len(problems) > 6 else "") + " — nothing written")
-            return False
-    written: typing.List[str] = []
-    for name, entries in sorted(merged.items()):
-        path = target if journey else scenarios_path(context, name)
-        if not entries and name:
-            if os.path.isfile(path):
-                os.remove(path)
-                with contextlib.suppress(OSError):
-                    os.rmdir(os.path.dirname(path))
-                written.append(f"{shown(path)} (gone — no criterion left)")
-                result.written.append(path)
-            continue
-        if not entries and not os.path.isfile(path):
-            continue
-        preamble = read_spec(path)[0]
-        title = "Journeys" if journey else f"{context} — {name}" if name else context or "Spec"
-        text = render_spec(preamble, entries, title)
-        if not os.path.isfile(path) or read_text(path) != text:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(text)
-            written.append(shown(path))
-            result.written.append(path)
+    written = write_context(result, context, target, merged, journey)
+    if written is None:
+        return False
     found = derived(story, spec)
     result.ok("spec", f"{', '.join(written) or shown(target)}: {sum(v == 'adds' for v in found.values())} added, "
                       f"{sum(v == 'changes' for v in found.values())} changed, {len(delta['removes'])} removed"
                       + (f", {len(delta['moves'])} moved" if delta["moves"] else "")
                       + (f", {len(delta['renames'])} rule(s) renamed" if delta["renames"] else ""))
+    return None
+
+
+def merge_task_spec(result: typing.Any, front: Front, story_id: str, runs: str) -> typing.Optional[bool]:
+    """The delivering gate's merge of a task's delta: the criteria it moves between its context's features, and from one
+    context to another, each out of the file it stood in and into its new one, key, rule, lines and tests word for
+    word. A task that moves nothing writes nothing."""
+    target, spec, _features, _feature = story_spec(front)
+    plan = os.path.join(runs, story_id, "plan.md")
+    if not target or journeys_hold(front) or not os.path.isfile(plan):
+        return None
+    text = read_text(plan)
+    delta, across = read_delta(text), cross_moves(text)
+    if not delta["moves"] and not across:
+        return None
+    written: typing.List[str] = []
+    if delta["moves"]:
+        context = str(front.get("context", "")).strip()
+        within = write_context(result, context, target, regroup_context(spec, delta))
+        if within is None:
+            return False
+        written += within
+    for context, files in sorted(move_across(text, read_context).items()):
+        moved = write_context(result, context, scenarios_path(context), files)
+        if moved is None:
+            return False
+        written += moved
+    result.ok("spec", f"{', '.join(written) or shown(target)}: {len(delta['moves'])} moved between features"
+                      + (f", {len(across)} moved between contexts" if across else "")
+                      + (f", {len(delta['features'])} feature(s) added" if delta["features"] else ""))
     return None
 
 
@@ -286,8 +371,8 @@ def keep_published_status(cwd: str, story_path: str, story_id: str, runs: str) -
     """The status the story is published over, kept: a take-back writes it back."""
     with places_in(cwd):
         before = read_front_matter(checkout_story(cwd, story_path))[0]
-        with open(os.path.join(evidence_dir(runs, story_id), "published-status"), "w", encoding="utf-8") as handle:
-            handle.write(str(before.get("status", "")).strip() + "\n")
+        write_utf8(os.path.join(evidence_dir(runs, story_id), "published-status"),
+                   str(before.get("status", "")).strip() + "\n")
 
 
 def publish_story(result: typing.Any, cwd: str, story_path: str, story_id: str, runs: str, config: Front) -> None:
@@ -314,19 +399,18 @@ def publish_story(result: typing.Any, cwd: str, story_path: str, story_id: str, 
                                  f"factory's commit is there, or a branch rule; needs-human")
         return
     head = git(cwd, "rev-parse", "HEAD")[1].strip()
-    with open(os.path.join(evidence_dir(runs, story_id), PUBLISHED), "w", encoding="utf-8") as handle:
-        handle.write(head + "\n")
+    write_utf8(os.path.join(evidence_dir(runs, story_id), PUBLISHED), head + "\n")
     result.ok("published", f"{prefix}{story_id} on {remote} carries the story as one commit {head[:12]} — delivered on "
                            f"its branch; `main` is not moved: a person merges it (merge request or push)")
 
 
 def prepare_delivery(result: typing.Any, story_path: str, story_id: str, front: Front, runs: str) -> bool:
     """What a delivering gate writes before the story says delivered — the document gate, the adopt gate and the
-    integrate gate alike: a task's findings closed, a story's delta merged into its context's spec. False where the
+    integrate gate alike: a task's findings closed and its moves merged, a story's delta merged into its context's spec. False where the
     merge refused."""
     if story_kind(front) == "task":
-        close_findings(result, front)
-        return True
+        close_findings(result, front, rows_left_open(runs, story_id))
+        return merge_task_spec(result, front, story_id, runs) is not False
     return merge_spec(result, story_path, story_id, front, runs) is not False
 
 
@@ -348,7 +432,7 @@ def keep_beside_delivery(result: typing.Any, story_path: str, story_id: str, fro
                               f"{shown(findings_path(story_path))} with what became of them")
     record_flaky_findings(result, story_path, story_id, front, runs)
     judge = os.path.join(runs, story_id, "judge.md")
-    unworded = [r[1] for r in confirmed_defects(read_text(judge)) if not r[5]] if os.path.isfile(judge) else []
+    unworded = [r.where for r in confirmed_defects(read_text(judge)) if not r.plain] if os.path.isfile(judge) else []
     if unworded:
         result.note("findings", f"{len(unworded)} confirmed defect(s) in judge.md without `{PLAIN_COLUMN}` "
                                 f"({', '.join(unworded[:3])}{' …' if len(unworded) > 3 else ''}) — the one sentence a "

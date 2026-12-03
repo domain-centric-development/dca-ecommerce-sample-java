@@ -22,13 +22,13 @@ import re
 import secrets
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
 import traceback
 import typing
 from .factory_process import scripts_dir
+from .desired_state import StopAsked, stop_record
 from ..git.worktree_steps import integrate_finish, link_places, worktree_prepare, worktree_remove
 from ..git.worktrees import has_worktree, worktree_of
 from ..pipeline.stage_rows import stage_windows, stage_named, stage_files, stage_order
@@ -36,30 +36,39 @@ from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from .....sharedkernel.adapter.outgoing.profile.profile_files import (
     kept_places, place, PROFILE_FILE, read_profile, resolve_profile, set_places)
 from ..files.story_layout import find_story, is_delivered, story_kind
+from ..git.main_line import commit_on_main_line
+from ..git.main_line_lock import MainLineLockFolder
+from ....application.shared.main_line_lock import MainLineHeld
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_front_matter, read_text
 from ..tools.streams import tokens_of
 from .....infrastructure.schedule import start_of
 from ..claims.remote_claims import claim_config_here
 from ..claims.checkout_claim import claim
 from ..git.checkout import Checkouts
-from ..files.windows import freeze_all
+from ..files.story_record import keep_streams
 from ..files.usage_files import journal_usage
-from ..files.run_marks import back_in, run_stories, step_open
-from ..files.journal_files import journal_writer
+from ..files.run_marks import run_stories, step_open
+from ..files.journal_files import journal_events, journal_writer
 from ..files.kept_files import stale_red_proof
 from ..stack.commands import run as run_command
 from ..git.integration import integration_target, lost_text
-from ....application.profile.profile_rules import first_word, perspectives_of
-from ..tools.agents import TOOL, TOOLS
+from ....application.profile.profile_rules import REVIEW_SKILL, first_word
+from ..tools.agents import TOOL, TOOLS, checkout_walls
 from .gate_process import GateProcess, hashing
 from ..files.guarded_files import announced_changes, guarded_set, present_files
 from ..files.round_files import clear_fresh, fresh_stage, ROUNDS_RECORD
 from ..files.pipeline_digest import GATE_FILES, PIPELINE_FILES, STAMP, pipeline_digest
 from ..files.snapshots import Edge
+from ..files.verdicts import hand_over_reads, inputs_digest, reads_field, standing_pass
 from ..tools.tool_choice import ToolChoice
 from ..tools.tool_processes import err, exit_field, flush, ToolProcesses, utc
-from ....application.shared.run_stop import Stopped
-from ....domain.model.stage import StageText, Window
+from .....sharedkernel.adapter.outgoing.platform.files import append_utf8, open_utf8, read_raw, unix_lines, write_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import at_or_below, posix, posix_join
+from .....sharedkernel.adapter.outgoing.platform.processes import (
+    DEVNULL, PIPE, STDOUT, Process, child_environment, run as run_process, start as start_process, which)
+from ....application.shared.run_stop import DOWN_EXIT, Stopped
+from ....domain.model.stage import RefusalClass, StageName, StageText, StoryKind, Window
+from ..files.hand_over_files import story_hand_over
 from ....domain.model.story_words import Place
 from ....domain.model.reach import Reach
 from ....domain.model.story import StorySource
@@ -67,19 +76,27 @@ from ..files.stage_evidence_files import source_of
 from ..files.status_facts import changed_production
 from ..stack.mutation_runs import mutation_command, run_mutation, score_of
 from ....domain.service.stage_brief import Brief, written
-from ..files.brief_files import brief_dir, EVERY_STAGE, write_brief, write_every_stage, write_file, write_told_everywhere
+from ..files.brief_files import brief_dir, EVERY_STAGE, given_digest, write_brief, write_every_stage, write_file, write_told_everywhere
 
-#: The process the reviewers are, and the brief it is told.
+#: The one review process of a story — its unit, its journal window, its stream's name —, and the brief it is told.
 REVIEW_PROCESS = "review"
 REVIEW_BRIEF = "review.md"
+#: The folder of the brief folder that holds the rule sets' indexes the reviewer loads, one `<rule set>.md` each.
+RULE_INDEXES = "rules"
 from ..files.request_files import default_by, REQUEST_JOURNAL, requests_dir
+from ..files.review_report_files import KEPT_FILE, ProjectAnchors, refused_reviews
+from ..files.rule_index import rule_set_indexes
+from ..files.skill_rules import SKILL_FOLDERS
+from ....domain.model.review_report import REVIEW_REPORT
 from ....application.requests.list_requests import target_text
 from ..files.run_readers import contradiction_in, needs_human_lines, open_decision_files, verdict_of_story
 from ....application.requests.request_queue import RequestQueue
 from ....application.requests.work_request import RequestWorked
 from ....application.shared.requests import RequestFacts
+from ....application.shared.reread_journal import RereadAsked
 from ....application.shared.story_integration import Lost
 from ....application.delivery.pipeline_rules import decides
+from ....application.shared.pipeline_workflow import workflow
 from ....application.shared.backlog_worker import Child
 from .....sharedkernel.application.profile_source import ProfileSource
 
@@ -99,9 +116,6 @@ from .....sharedkernel.application.profile_source import ProfileSource
 #: of them — and a shell that prints two files at once cuts the output short, which is what made the second read
 READ_ONCE = ("Read each of these files once, whole, with a read of its own — never two in one shell command, whose "
              "output is cut short — and do not read one again: it stays in front of you.")
-
-STAGE_SHELL = ("cd, ls, cat, head, tail, wc, sort, grep, diff, pwd, and git status, git diff, git log, git ls-files, "
-               "git apply --check, and git rm (a file the plan removes)")
 
 
 
@@ -124,6 +138,9 @@ class RunCases(typing.Protocol):
 
     def queue(self, run: Run) -> RequestQueue:
         """The requests as the run works them (`RequestQueue`)."""
+
+    def ask_reread(self, run: Run, story: str, digest: str) -> RereadAsked:
+        """The fresh readers asked to read a released story again (`AskRereadUseCase`): how its re-read stands."""
 
     def work_request(self, run: Run, request_id: str, tool: str) -> RequestWorked:
         """One request worked (`WorkRequestUseCase`): what it said and its exit."""
@@ -168,7 +185,7 @@ class Run(ProfileSource):
         self.runs = runs
         absolute = os.path.isabs(runs) or re.match(r"^[A-Za-z]:", runs)
         parent = os.path.dirname(runs) if absolute else os.path.join(home, os.path.dirname(runs))
-        self.stop_file = os.path.join(parent, "stop").replace("\\", "/") if absolute else f"{home}/{os.path.dirname(runs)}/stop"
+        self.stop_file = posix_join(parent, "stop") if absolute else f"{home}/{os.path.dirname(runs)}/stop"
         # `up` lays it, `down` takes it away: while it is there the worker takes the backlog's stories (WP-177)
         self.backlog_file = os.path.join(os.path.dirname(self.stop_file), "backlog")
         self.lock_dir = f"{os.path.dirname(runs)}/integrate.lock" if absolute else f"{home}/{os.path.dirname(runs)}/integrate.lock"
@@ -192,18 +209,24 @@ class Run(ProfileSource):
         self.read_dirs: typing.List[str] = []
         self.tool_in_flight = ""
         self.request_in_flight = ""         # the request whose process runs: a window it opens is its to measure
-        self.pipeline_sha = os.environ.get("FACTORY_RUNNER_PIPELINE_SHA", "")
+        self.pipeline_sha = ""              # the stamp's hash, read at every story's start (`take_pipeline`)
         self.claimed = False
         self.lock_held = False
         self.sleeping = False
         self.pending: typing.Optional[int] = None
-        self.tools = ToolChoice(self.profile, self.py, self.gate_rel)
+        self.tools = ToolChoice(self.profile, self.py, self.gate_rel, self.cli_rel)
         self.timeout = self.tools.stage_timeout(self.gate_installed())
         self.processes = ToolProcesses(self, self.tools)
         self.gates = GateProcess(self)
         #: gate folder → whether its gate is this process's own package, by content (`runs_the_gate`)
         self.same_gate: typing.Dict[str, bool] = {}
         self.own_digest: typing.Optional[str] = None
+
+    @property
+    def holder(self) -> str:
+        """The process that holds a stage it starts, as the journal names it (`holder=`): this host and this process —
+        whether the stage still runs is whether this process does (`run_marks.holder_alive`)."""
+        return f"runner:{socket.gethostname() or 'host'}:{os.getpid()}"
 
     @property
     def cases(self) -> RunCases:
@@ -213,11 +236,15 @@ class Run(ProfileSource):
         return self._cases
 
     # --- processes -----------------------------------------------------------------------------------------
-    def wait(self, process: "subprocess.Popen[bytes]", timeout: typing.Optional[float] = None) -> int:
+    def wait(self, process: "Process[bytes]", timeout: typing.Optional[float] = None) -> int:
         return process.wait(timeout=timeout)
 
     def checkpoint(self) -> None:
-        """A TERM or HUP that arrived ends the run here — between stages, never inside one."""
+        """A TERM or HUP that arrived, or the stop record `down` wrote, ends the run here — between stages, never
+        inside one; the record is the channel on every OS."""
+        if self.pending is None and stop_record(self.stop_file, self.worker) is StopAsked.STAGE:
+            err("factory: down was asked — after the running stage, nothing more starts")
+            self.pending = DOWN_EXIT
         if self.pending is not None:
             code, self.pending = self.pending, None
             raise Stopped(code)
@@ -226,18 +253,17 @@ class Run(ProfileSource):
             cwd: typing.Optional[str] = None, env: typing.Optional[typing.Mapping[str, str]] = None,
             stdin: typing.Optional[int] = None, stdout: typing.Optional[int] = None) -> typing.Tuple[int, str]:
         """A child process run to its end: (exit code, its stdout when captured)."""
-        out = subprocess.PIPE if capture else stdout
-        errors = subprocess.STDOUT if merge else (subprocess.DEVNULL if quiet else None)
+        out = PIPE if capture else stdout
+        errors = STDOUT if merge else (DEVNULL if quiet else None)
         flush()
-        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=out, stderr=errors)
+        process = start_process(argv, cwd, env=env, stdin=stdin, stdout=out, stderr=errors)
         data = b""
         if capture:
             data, _ = process.communicate()
             code = process.returncode
         else:
             code = self.wait(process)
-        # A Python child on Windows writes its lines with \r\n: read as bytes, the \r would stay on every field.
-        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n") if capture else ""
+        text = unix_lines(data.decode("utf-8", errors="replace")) if capture else ""
         return code, text.rstrip("\n")
 
     def cli(self, *args: str, quiet: bool = True, merge: bool = False, cwd: typing.Optional[str] = None,
@@ -268,7 +294,7 @@ class Run(ProfileSource):
                 code = 1
             finally:
                 os.chdir(here)
-        return code, out.getvalue().replace("\r\n", "\n").rstrip("\n")
+        return code, out.getvalue().rstrip("\n")
 
     def profile(self) -> typing.Dict[str, str]:
         """The stack profile as a cli started here would read it, with the places set from it — in a story's
@@ -280,9 +306,7 @@ class Run(ProfileSource):
 
     def home_env(self) -> typing.Dict[str, str]:
         """The environment of a call made in the main checkout: no FACTORY_HOME, as there."""
-        env = dict(os.environ)
-        env.pop("FACTORY_HOME", None)
-        return env
+        return child_environment({"FACTORY_HOME": None})
 
     def journal_line(self, story: typing.Optional[str], line: str) -> None:
         """Every journal line is numbered under the journal's lock, a folder — the same for the gate, the cli and
@@ -291,8 +315,7 @@ class Run(ProfileSource):
         if not story:                       # a request's process belongs to no story: the request journal takes it
             with contextlib.suppress(OSError):
                 os.makedirs(requests_dir(), exist_ok=True)
-                with open(os.path.join(requests_dir(), REQUEST_JOURNAL), "a", encoding="utf-8", newline="\n") as handle:
-                    handle.write(line + "\n")
+                append_utf8(os.path.join(requests_dir(), REQUEST_JOURNAL), line + "\n")
             return
         with contextlib.suppress(OSError, GateError, ValueError):   # an unwritable journal costs the line, not the run
             journal_writer(place("runs"), story).write(line + "\n")
@@ -302,7 +325,7 @@ class Run(ProfileSource):
         """A step the runner works itself — integrate, merge, format — journaled as running (`step-start`/
         `step-end`), so the status shows it with its clock; no stage's reader counts it as a stage run. A delivery
         ends its integrate step itself, before its commit; the runner ends a step the journal still shows open."""
-        self.journal_line(story, f"{utc()}\tstep-start\t{name}\tby=runner")
+        self.journal_line(story, f"{utc()}\tstep-start\t{name}\tby=runner\tholder={self.holder}")
         code: typing.Optional[int] = None
         try:
             yield
@@ -371,22 +394,33 @@ class Run(ProfileSource):
             finally:
                 flush()
 
-    def guard_pipeline_start(self) -> int:
+    def take_pipeline(self) -> int:
+        """At the run's start and at every story's and request's start: the pipeline's identity is what the install
+        stamp records, read from disk each time — never one held from an earlier start, so an `update` installed while
+        the runner waited is the pipeline the next story runs on. A pipeline on disk that is not the one the stamp
+        records was changed by hand: nothing starts."""
         stamp = os.path.join(self.home, STAMP)
         if not os.path.isfile(stamp):
+            self.pipeline_sha = ""
             return 0
-        self.pipeline_sha = self.pipeline_hash() or ""
-        if not self.pipeline_sha:
+        now = self.pipeline_hash() or ""
+        if not now:
+            self.pipeline_sha = ""
             return 0
         stamped = next((line.split(":", 1)[1].strip() for line in read_text(stamp).splitlines()
                         if line.startswith("sha256:")), "")
         if not stamped:
             err(f"factory: {STAMP} carries no hash (installed before 0.68.0) — the gates compare against the pipeline as it")
             err("factory:   is now; 'factory.sh update' records one.")
-        elif stamped != self.pipeline_sha:
+            self.pipeline_sha = now
+            return 0
+        if stamped != now:
             err(f"factory: the installed pipeline is not the one {STAMP} records — a file under .agents/factory/ changed")
             err("factory:   since the install. Nothing was started; 'factory.sh update' installs it again.")
             return 7
+        if self.pipeline_sha and self.pipeline_sha != stamped:
+            err("factory: the pipeline was updated while the runner waited — the next story runs on it")
+        self.pipeline_sha = stamped
         return 0
 
     def guard_pipeline(self, stage: str, story: str) -> int:
@@ -401,7 +435,7 @@ class Run(ProfileSource):
         err("factory:   from the stage that changed it.")
         self.journal_line(story, f"{utc()}\tpipeline-changed\t{stage}")
         with contextlib.suppress(OSError):
-            open(self.stop_file, "w").close()
+            write_utf8(self.stop_file, "")
         return 7
 
     # --- the checkout ----------------------------------------------------------------------------------------
@@ -419,8 +453,8 @@ class Run(ProfileSource):
         if self.claimed:
             self.claimed = False
             with contextlib.suppress(Exception):
-                subprocess.run([sys.executable, self.cli_path, "--release", self.worker], cwd=self.home,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.home_env())
+                run_process([sys.executable, self.cli_path, "--release", self.worker], self.home, stdout="null",
+                            stderr="null", env=self.home_env())
 
     def renew(self) -> bool:
         """The claim, renewed before a stage: False when another worker took the checkout over."""
@@ -430,48 +464,34 @@ class Run(ProfileSource):
 
     def take_claim(self, say: typing.Callable[..., typing.Any]) -> int:
         """Take or renew the checkout's claim — one per main checkout, so a worktree renews its home's — after the
-        stories' journals are frozen, as every command that writes does. 3 when another worker holds it; 1 when the
-        claim cannot be written."""
+        ended processes' streams are kept. 3 when another worker holds it; 1 when the claim cannot be written."""
         self.profile()
-        freeze_all(place("runs"))
+        keep_streams(place("runs"))
         try:
             return claim(os.getcwd(), self.worker, say, self.checkouts)
         except (OSError, ValueError):
             return 1
 
     def take_lock(self) -> int:
-        """One integration at a time: the git work in the main checkout runs under a lock beside the run folder."""
-        with contextlib.suppress(OSError):
-            os.makedirs(os.path.dirname(self.lock_dir), exist_ok=True)
-        stale = int(os.environ.get("FACTORY_STALE_AFTER") or 7200)
-        while True:
-            try:
-                os.mkdir(self.lock_dir)
-                self.lock_held = True
-                return 0
-            except FileExistsError:
-                pass
-            except OSError:
-                if not os.path.isdir(os.path.dirname(self.lock_dir)):
-                    err(f"factory: no place for the lock at {self.lock_dir}")
-                    return 1
-            try:
-                age = int(time.time() - os.path.getmtime(self.lock_dir))
-            except OSError:
-                age = 0
-            if age > stale:
-                err(f"factory: {self.lock_dir} is {age}s old — its holder ended without giving it back; taken over.")
-                with contextlib.suppress(OSError):
-                    os.rmdir(self.lock_dir)
-                continue
-            self.sleep(2)
+        """The main line's one lock (`MainLineLockFolder`), beside the run folder: integrate holds it from its merge
+        to its landing, the worktrees are laid and the requests worked under it; waited for until it is free. 1 when
+        it has no place."""
+        try:
+            self.main_line().take()
+        except MainLineHeld as held:
+            err(f"factory: {held}")
+            return 1
+        self.lock_held = True
+        return 0
 
     def drop_lock(self) -> int:
         if self.lock_held:
             self.lock_held = False
-            with contextlib.suppress(OSError):
-                os.rmdir(self.lock_dir)
+            self.main_line().drop()
         return 0
+
+    def main_line(self) -> MainLineLockFolder:
+        return MainLineLockFolder(self.lock_dir, self.worker, None, self.sleep)
 
     def sleep(self, seconds: float) -> None:
         """A pause a TERM or HUP ends at once — nothing runs beside it."""
@@ -501,7 +521,12 @@ class Run(ProfileSource):
                 walls += [f"{self.home}/{PROFILE_FILE}", f"{here}/{PROFILE_FILE}"]
             else:
                 walls.append(f"{here}/{wall.value}")
-        return list(dict.fromkeys(w.replace(os.sep, "/") for w in walls))
+        return list(dict.fromkeys(posix(w) for w in walls))
+
+    def checkout_walls(self) -> typing.List[str]:
+        """The main checkout outside the story's worktree and the folders linked to it — refused to every editing tool
+        of a stage that works in the worktree, so the stage cannot change the main checkout at all."""
+        return checkout_walls(self.home, self.pwd, self.add_dirs)
 
     def skill_reach(self) -> typing.List[str]:
         """Where the skills a run reads really are (WP-184): a linked skill folder's target and the plugins the tool
@@ -521,12 +546,13 @@ class Run(ProfileSource):
             plugins = os.path.join(os.path.expanduser("~"), tool.plugin_home) if tool.plugin_home else ""
             if plugins and os.path.isdir(plugins):
                 found.append(os.path.realpath(plugins))
-        inside = os.path.realpath(self.home) + os.sep
-        return list(dict.fromkeys(f for f in found if not (f + os.sep).startswith(inside)))
+        inside = os.path.realpath(self.home)
+        return list(dict.fromkeys(f for f in found if not at_or_below(f, inside)))
 
     def invoke(self, tool: str, prompt: str, raw: str, stage: str, story: typing.Optional[str],
                count: bool = True) -> int:
-        """One stage's tool process (`ToolProcesses.invoke`), counted against `--max-stages` where `count`."""
+        """One stage's tool process (`ToolProcesses.invoke`), a session of its own, counted against `--max-stages`
+        where `count`."""
         if count:
             self.invocations += 1
         return self.processes.invoke(tool, prompt, raw, stage, story)
@@ -540,14 +566,28 @@ class Run(ProfileSource):
         self.profile()
         return needs_human_lines(path) is not None
 
-    def back_to(self, story: str, stage: typing.Optional[str] = None) -> str:
-        """The stage a refusal sends the story back to: from the judge's file (`build` without one); with a stage,
-        `test` where that stage found the defect in a test's own code, else nothing."""
+    def refusal_of(self, story: str, stage: str) -> typing.Optional[RefusalClass]:
+        """The refusal class <stage>'s hand-over names on its `back:` line — the file the stage table names for it;
+        None where it names none or the stage wrote nothing."""
         self.profile()
-        path = os.path.join(place("runs"), story, stage_files()[stage] if stage else "judge.md")
-        if stage:
-            return stage_of(Role.TESTS) if os.path.isfile(path) and back_in(read_text(path)) == stage_of(Role.TESTS) else ""
-        return back_in(read_text(path)) if os.path.isfile(path) else "build"
+        block = story_hand_over(place("runs"), story, stage)
+        return workflow().refusal_named(StageName(stage), block) if block is not None else None
+
+    def sent_here(self, story: str, stage: str, verdict: bool = True) -> str:
+        """The hand-overs that named a refusal class the stage table routes to <stage> for <story>'s kind — a round
+        sent here, said in its prompt with the file to read; the judge's among them unless its verdict is said apart
+        (<verdict> False)."""
+        kind = StoryKind(self.kind_of(story))
+        judges = stage_of(Role.JUDGES)
+        said = ""
+        for sender in stage_order(kind.value):
+            if sender == stage or (sender == judges and not verdict):
+                continue
+            named = self.refusal_of(story, sender)
+            if named is not None and workflow().taker(kind, named) == StageName(stage):
+                said += (f" The {sender} stage sent the story here (`back: {named.value}`): "
+                         f"{self.runs}/{story}/{stage_files()[sender]}.")
+        return said
 
     def start_stage(self, story: str) -> str:
         self.profile()
@@ -606,9 +646,9 @@ class Run(ProfileSource):
             return "story"
 
     def stopped_for_human(self, artefact: str, stage: str, story: str) -> int:
-        """A stage that ends with a needs-human section has stopped: name the record and the command that resumes.
-        3 when the question is a record — what a backlog run can wait on —, 1 when the section names none."""
-        err(f"factory: stage '{stage}' ends with a needs-human section — the run stops here.")
+        """A stage whose hand-over asks a person (`needs_human:`) has stopped: name the record and the command that
+        resumes. 3 when the question is a record — what a backlog run can wait on —, 1 when it names none."""
+        err(f"factory: stage '{stage}' asks a person (`needs_human:` in its hand-over) — the run stops here.")
         self.profile()
         rows = [line.split("\t") for line in needs_human_lines(artefact, story) or [] if line.strip()]
         ids = [row[0] for row in rows]
@@ -618,17 +658,26 @@ class Run(ProfileSource):
             self.journal_line(story, f"{utc()}\tcontradiction\t{stage}" + (f"\tdecision={','.join(ids)}" if ids else ""))
             err(f"factory:   the stage found the specification contradicting itself: {said}")
         if not ids:
-            err("factory:   the section names no 'decision: <id>' — the stage has to write the question as")
+            err("factory:   it names no decision record — the stage has to write the question as")
             err("factory:   <story>/decisions/<nn>.md in the story's folder; the next gate refuses a question nobody was asked.")
         for rid in ids:
             record = next((row[2] for row in rows if row[0] == rid and len(row) > 2), "")
             if record and record != "-" and os.path.isfile(record):
                 applies = next((row[1] for row in rows if row[0] == rid and len(row) > 1 and row[1] != "-"), "")
-                err(f"factory:   decision {rid} → {record} — answer it there under '## Answer'")
-                err(f"factory:   with answer:, by: and at:, then: factory.sh run --story {story} — it resumes at "
+                err(f"factory:   decision {rid} → {record} — answer it: factory.sh answer {rid} <option> --why \"…\"")
+                err(f"factory:   then: factory.sh run --story {story} — it resumes at "
                     f"{applies or stage}, or earlier where the answer's applies: names an earlier stage")
             else:
                 err(f"factory:   decision {rid} is named but its record {record or 'beside the story'} does not exist.")
+        # the question is the person's to answer in the main checkout: committed there now, never left for their
+        # next commit to meet
+        asked = [row[2] for row in rows if len(row) > 2 and row[2] not in ("", "-") and os.path.isfile(row[2])]
+        if asked:
+            kept = commit_on_main_line(os.path.dirname(asked[0]), asked,
+                                       f"chore({story}): ask {', '.join(ids)}\n\nStory: {story}\n")
+            if kept.refusal:
+                err(f"factory:   the question could not be committed on the main line: {kept.refusal}")
+                return 1
         err(f"factory:   read {artefact} and decide; the stages after it were not run.")
         return 3 if ids else 1
 
@@ -637,8 +686,7 @@ class Run(ProfileSource):
         count = int("".join(c for c in read_text(path) if c.isdigit()) or 0) if os.path.isfile(path) else 0
         count += 1
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(f"{count}\n")
+        write_utf8(path, f"{count}\n")
         return count
 
     def reset_rounds(self, story: str, given_from: str) -> None:
@@ -656,9 +704,10 @@ class Run(ProfileSource):
         first = TOOL[tool].skills if tool in TOOL else ""
         return [d for d in (first, *TOOL_SKILL_DIRS, ".agents/skills") if d]
 
-    def where_things_are(self, tool: str, story: typing.Optional[str], rules: bool = False) -> str:
+    def where_things_are(self, tool: str, story: typing.Optional[str], rules: bool = False, unit: str = "") -> str:
         """What a stage otherwise searches for — the profile, the run folder, the gate's expectations, the
-        catalog — named in its prompt; with <rules>, what every stage is told, for a session without a brief."""
+        catalog — named in its prompt, and the shell <unit> has, written from the list its allow-list is written from;
+        with <rules>, what every stage is told, for a session without a brief."""
         common = f" What every stage is told: {self.told_everywhere()}." if rules else ""
         catalog = ""
         profile = self.profile()
@@ -676,17 +725,15 @@ class Run(ProfileSource):
         folders = (f"; the story's run folder {self.runs}/{story}/; its evidence folder {self.evidence_rel()}/{story}/"
                    if story else "")
         return (f"Where things are: the stack profile is {PROFILE_FILE}{folders}; what the gate checks in a stage's file: "
-                f"`{self.py} {cli_path} --contract <stage>`.{common}{catalog} The shell you have without asking: "
-                f"the gate, the cli, the profile's commands, and {STAGE_SHELL}.")
+                f"`{self.py} {cli_path} --contract <stage>`.{common}{catalog} {self.tools.offered(unit)}")
 
     def told_everywhere(self) -> str:
         """What every stage is told, written for a session that works no stage — the file, as its prompt names it."""
         return write_told_everywhere(self.runs, self.cases.every_stage(self).value)
 
     def cli_rel(self) -> str:
-        """The cli as a stage's prompt names it: the project's copy by the path its allow-list grants
-        (`.agents/factory/factory-cli.py`, linked into a story's worktree), else relative to where the stage works.
-        An absolute path is a command the allow-list does not cover, and the stage is refused it."""
+        """The cli as a stage's prompt names it and its allow-list grants it (`ToolChoice.heads`): the project's copy
+        (`.agents/factory/factory-cli.py`, linked into a story's worktree), else relative to where the stage works."""
         if os.path.isfile(".agents/factory/factory-cli.py"):
             return ".agents/factory/factory-cli.py"
         return self.cli_path[len(self.pwd) + 1:] if self.cli_path.startswith(self.pwd + "/") else self.cli_path
@@ -720,7 +767,7 @@ class Run(ProfileSource):
                dry: bool = False) -> typing.Tuple[str, typing.List[str]]:
         """What <stages> are told for <story>, written into its evidence folder (named only, in a dry run): what every
         stage is told once, each stage's own brief beside it — the files as the prompt names them."""
-        folder = brief_dir(self.runs, story).replace(os.sep, "/")   # a prompt names places with `/`, on Windows too
+        folder = posix(brief_dir(self.runs, story))   # a prompt names places with `/`, on Windows too
         every = f"{folder}/{EVERY_STAGE}"
         own = [f"{folder}/{stage}.md" for stage in stages]
         if dry:
@@ -739,7 +786,20 @@ class Run(ProfileSource):
         """The prompt's first sentence for one stage: the stage, the story and the brief it works by."""
         every, (own,) = self.briefs(story, [stage], dry)
         return (f"Carry out the {stage} stage of the delivery pipeline for backlog story {story}. Its brief: {own}; "
-                f"what every stage is told: {every} — read both whole, then work by them. {READ_ONCE}")
+                f"what every stage is told: {every} — read both whole, then work by them.{self.brief_lines(story, [stage], dry)} "
+                f"{READ_ONCE}")
+
+    def brief_lines(self, story: str, stages: typing.Sequence[str], dry: bool) -> str:
+        """The brief each stage's hand-over names in its block, said in the prompt itself: a session that works two stages
+        reads the second brief less carefully than the first, and the gate refuses a hand-over without it."""
+        if dry:
+            return ""
+        said = [(stage, given_digest(self.runs, story, stage)) for stage in stages]
+        said = [(stage, digest) for stage, digest in said if digest]
+        if not said:
+            return ""
+        return " The block of each hand-over names its brief: " + ", ".join(
+            f"{stage} `brief: {digest}`" for stage, digest in said) + "."
 
     def fresh_sentence(self, story: str, stages: typing.Sequence[str], dry: bool) -> typing.Optional[str]:
         """What a fresh restart (RUN-ROUNDS-3) is told in place of the earlier attempt's account: where it works from.
@@ -758,27 +818,43 @@ class Run(ProfileSource):
                 f"account is not yours to continue. The working tree is as that attempt left it; the round record "
                 f"names what it changed, and part of it may be right.")
 
+    def reviewed_change(self, story: str, stage: str) -> str:
+        """What the stage the reviews run before (`Workflow.reviewed_before`) works from, named in its prompt: it
+        starts in a session of its own — never the builder's —, so its input is the story's change as the one change
+        set's views hold it (`story.diff`, `changed.txt`) and the review findings the gate kept of it (`reviews.md`,
+        `GATE-REVIEW-ANCHORS`) — never the review's report, whose dropped findings are not its. "" for any other
+        stage."""
+        if workflow().reviewed_before(StoryKind(self.kind_of(story))) != StageName(stage):
+            return ""
+        evidence = self.evidence(story)
+        kept = f"{self.runs}/{story}/{KEPT_FILE}"
+        return (f" You start in a session of your own, without the builder's: your input is the story's change — "
+                f"{evidence}/story.diff, its files in {evidence}/changed.txt — and the review findings the gate kept "
+                f"of it, {kept if os.path.isfile(kept) else f'none ({kept} was not written)'}; never the reports "
+                f"under {self.runs}/{story}/reviews/.")
+
     def prompt_for(self, stage: str, story: str, dry: bool = False) -> str:
         fresh = self.fresh_sentence(story, [stage], dry)
+        reviewed = self.reviewed_change(story, stage)
         if fresh is not None:
             guard = self.guard_sentence() if stage in stage_named() and stage_named()[stage].guarded else ""
             return (f"{self.opening(stage, story, dry)}{self.worktree_sentence()} "
-                    f"{self.where_things_are(self.tool_in_flight, story)}{guard}{fresh}")
+                    f"{self.where_things_are(self.tool_in_flight, story, unit=stage)}{guard}{reviewed}{fresh}")
         repeat = ""
         if os.path.isfile(f"{self.runs}/{story}/.gate-{stage}.txt"):
             repeat = f" The gate refused this stage before: {self.runs}/{story}/.gate-{stage}.txt."
         later = self.later_refusals(story, stage, "this stage")
         if later and stage == self.start_stage(story):
             repeat += later
-        if stage == stage_of(Role.TESTS) and self.back_to(story, stage_of(Role.BUILDS)) == stage_of(Role.TESTS):
-            repeat += f" The build stage sent the story back: {self.runs}/{story}/build.md."
+        if stage != stage_of(Role.JUDGES):
+            repeat += self.sent_here(story, stage)
         if stage == stage_of(Role.TESTS):
             repeat += self.red_stale_sentence(story)
         if stage == stage_of(Role.JUDGES) and os.path.isfile(f"{self.runs}/{story}/.judge-previous.md"):
             repeat = f" This is a repeat round; the previous verdict: {self.runs}/{story}/.judge-previous.md."
         guard = self.guard_sentence() if stage in stage_named() and stage_named()[stage].guarded else ""
         return (f"{self.opening(stage, story, dry)}{self.worktree_sentence()} "
-                f"{self.where_things_are(self.tool_in_flight, story)}{guard}{repeat}")
+                f"{self.where_things_are(self.tool_in_flight, story, unit=stage)}{guard}{reviewed}{repeat}")
 
     def integrate_prompt(self, story: str, conflicts: str, lost: typing.Optional[Lost] = None) -> str:
         if lost:
@@ -787,10 +863,11 @@ class Run(ProfileSource):
                     f"test the main line holds — {lost_text(lost)}. Put the main line's side back beside the story's "
                     f"(`git show {target}:<file>` shows it) and edit nothing else; the merge is committed, add a row "
                     f"for each file to integrate.md.{self.worktree_sentence()} "
-                    f"{self.where_things_are(self.tool_in_flight, story)}")
+                    f"{self.where_things_are(self.tool_in_flight, story, unit=stage_of(Role.INTEGRATES))}")
         return (f"{self.opening('integrate', story)} Merging the main line into this story's "
                 f"branch stopped on conflicts in: {conflicts}. Their list: {self.evidence(story)}/conflicts."
-                f"{self.worktree_sentence()} {self.where_things_are(self.tool_in_flight, story)}")
+                f"{self.worktree_sentence()} "
+                f"{self.where_things_are(self.tool_in_flight, story, unit=stage_of(Role.INTEGRATES))}")
 
     # --- the gate --------------------------------------------------------------------------------------------
     def owned_invoke(self, story: str, window: str, call: typing.Callable[[], int]) -> int:
@@ -804,8 +881,9 @@ class Run(ProfileSource):
             self.gates.owned("end", window, story, 1)
             raise
 
-    def gate(self, stage: str, story: str, gate_path: typing.Optional[str] = None) -> int:
-        """The gate of <stage> over <story> (`GateProcess.gate`), never under a pipeline that changed under the run."""
+    def gate(self, stage: str, story: str, gate_path: typing.Optional[str] = None, before: bool = False) -> int:
+        """The gate of <stage> over <story> (`GateProcess.gate`), never under a pipeline that changed under the run;
+        <before> the stage, over its inputs alone."""
         gate_path = gate_path or self.gate_path
         if not os.path.isfile(gate_path):
             err(f"factory: no gate at {gate_path} — run 'factory.sh setup'")
@@ -814,7 +892,39 @@ class Run(ProfileSource):
         os.makedirs(self.evidence(story), exist_ok=True)
         if self.guard_pipeline(stage, story):
             raise Stopped(7)
-        return self.gates.gate(stage, story, gate_path)
+        if self.verdict_stands(stage, story, before):
+            return 0
+        return self.gates.gate(stage, story, gate_path, before)
+
+    @decides("RUN-WINDOW-4")
+    def verdict_stands(self, stage: str, story: str, before: bool = False) -> bool:
+        """A builder stage's gate whose newest verdict on today's inputs is a pass is not judged again: the pass stands,
+        journaled as standing (`reused=<seq>`) so the order of the passes stays the story's. Only the builder's gates —
+        the verifier's and integrate's deliver, and a delivery is no verdict to reuse."""
+        found = workflow().stage(StageName(stage))
+        if found is None or found.window is not Window.BUILDER:
+            return False
+        self.profile()
+        runs = place("runs")
+        try:
+            story_path: typing.Optional[str] = find_story(place("epics"), story)
+        except GateError:
+            story_path = None
+        inputs = inputs_digest(os.getcwd(), runs, story, stage, story_path, self.checkouts, before)
+        passed = standing_pass(runs, story, stage, inputs)
+        if passed is None:
+            return False
+        print(f"factory: gate '{stage}' passed on these inputs at journal line {passed} — the verdict stands, it is not "
+              f"judged again.")
+        stood: typing.Mapping[str, str] = next((e["fields"] for e in journal_events(runs, story)
+                                                if e["seq"] == passed), {})
+        self.journal_line(story, "\t".join([utc(), "gate", stage, "exit=0", "by=runner"]
+                                            + ([f"contract={stood['contract']}"] if stood.get("contract") else [])
+                                            + (["before=1"] if before else [])
+                                            + [f"inputs={inputs}", reads_field(hand_over_reads(runs, story, stage, before)),
+                                               f"reused={passed}"]))
+        return True
+
 
     # --- the budget before a dispatch ------------------------------------------------------------------------
     def used_tokens(self, story: str) -> int:
@@ -846,7 +956,7 @@ class Run(ProfileSource):
         self.gates.owned("start", window, story)
         tool = self.tools.tool_for(window, tool)
         self.journal_line(story, f"{utc()}\tstage-start\t{window}\ttool={tool}{self.tools.effort_field(tool, window)}"
-                                 f"\tstages={','.join(stages)}")
+                                 f"\tstages={','.join(stages)}\tholder={self.holder}")
         began = time.time()
         invoked = self.owned_invoke(story, window, lambda: self.invoke(tool, prompt, raw, window, story))
         self.processes.record_usage(story, window, tool, raw, int(time.time() - began))
@@ -878,22 +988,23 @@ class Run(ProfileSource):
                   f"this one session: {', '.join(stages)}. {self.window_briefs(story, stages, dry)} The gate: "
                   f"`{self.py} {self.gate_rel} --story {story} --stage <stage> --brief`; the skeletons: "
                   f"`{self.py} {self.cli_rel()} --files-skeleton {story} <stage>`, "
-                  f"`{self.py} {self.cli_rel()} --plan-skeleton {story}`. {self.where_things_are(tool, story)}")
+                  f"`{self.py} {self.cli_rel()} --plan-skeleton {story}`. "
+                  f"{self.where_things_are(tool, story, unit='builder')}")
         prompt += self.guard_sentence()
         fresh = self.fresh_sentence(story, stages, dry)
         if fresh is not None:
             prompt += fresh
-        elif self.back_to(story, stage_of(Role.BUILDS)) == stage_of(Role.TESTS):
-            prompt += f" The build stage sent the story back: {self.runs}/{story}/build.md."
+        else:
+            prompt += "".join(self.sent_here(story, stage, verdict=False) for stage in stages)
         if stage_of(Role.TESTS) in stages:
             prompt += self.red_stale_sentence(story)
         for earlier in stages if fresh is None else ():
             if os.path.isfile(f"{self.runs}/{story}/.gate-{earlier}.txt"):
                 prompt += f" The gate refused stage {earlier} before: {self.runs}/{story}/.gate-{earlier}.txt."
         prompt += self.later_refusals(story, stages[-1], f"stage {start}") if fresh is None else ""
-        if fresh is None and os.path.isfile(f"{self.runs}/{story}/judge.md") \
-                and self.verdict_of(story) == "changes-requested":
-            prompt += f" The judge asked for changes: {self.runs}/{story}/judge.md."
+        judged = f"{self.runs}/{story}/{stage_files()[stage_of(Role.JUDGES)]}"
+        if fresh is None and os.path.isfile(judged) and self.verdict_of(story) == "changes-requested":
+            prompt += f" The judge asked for changes: {judged}."
         print(f"── stage {'+'.join(stages)}  (tool: {tool}, one shared context)")
         if dry:
             self.processes.dry_lines(tool, prompt, "builder")
@@ -911,72 +1022,105 @@ class Run(ProfileSource):
     def window_briefs(self, story: str, stages: typing.Sequence[str], dry: bool) -> str:
         every, own = self.briefs(story, stages, dry)
         return (f"What every stage is told: {every} — read it whole first; each stage's brief, read whole before the "
-                f"stage: {', '.join(f'{stage} {path}' for stage, path in zip(stages, own))}. {READ_ONCE}")
+                f"stage: {', '.join(f'{stage} {path}' for stage, path in zip(stages, own))}."
+                f"{self.brief_lines(story, stages, dry)} {READ_ONCE}")
 
     def run_reviews(self, story: str, tool: str, dry: bool) -> int:
-        """One tool process per perspective, started at once, each writing reviews/<perspective>.md; the judge then
-        converges from the files."""
+        """One review process per story: the review skill with the project's rule sets loaded beside it — the skills with
+        rule ids the stages that write the change carry, so what is checked is what was loaded —, writing
+        reviews/review.md in the skill's format; the gate then keeps the findings that hold in reviews.md, which tidy and
+        the judge read. A rule set reaches the reviewer as its rule index, written into the story's brief folder from
+        the skill as the project installs it — a published rule set or the project's own alike —, never stale; the
+        skill itself is opened only to understand one of its rules."""
         self.profile()
-        rows = [(name, carrier) for name, carrier in perspectives_of(read_profile(resolve_profile(None, os.getcwd())))
-                if name]
-        if not rows:
-            return 0
-        names = [row[0] for row in rows]
-        carriers = [row[1] for row in rows]
+        profile = read_profile(resolve_profile(None, os.getcwd()))
+        anchors = ProjectAnchors(os.getcwd(), profile)
+        sets = anchors.rule_sets()
+        # where this project writes its rules down beyond its documents — the factory's knowledge, never the skill's
+        sources = anchors.sources()
         folder = f"{self.runs}/{story}/reviews"
-        print(f"   reviews: {', '.join(names)} — one process each, at once; the judge converges from "
-              "reviews/<perspective>.md")
-        # A reviewer is told what reaches it by name (`processes: [review]`), not what every stage is told.
-        every = f"{brief_dir(self.runs, story).replace(os.sep, '/')}/{REVIEW_BRIEF}"
+        report = f"{folder}/{REVIEW_REPORT}.md"
+        against = ", ".join(sets) or "the project's written rules alone"
+        # A rule a check this project runs holds is the check's to judge: its rule set's index leaves it out.
+        holding = anchors.holding()
+        held = f", {len(holding.held)} rule(s) held by checks this project runs left out" if holding.held else ""
+        print(f"   review: {against} — one process{held}; the gate keeps the "
+              f"findings that hold in {self.runs}/{story}/{KEPT_FILE}")
+        # The reviewer is told what reaches it by name (`processes: [review]`), not what every stage is told; the form
+        # of its report is the review skill's, the one the gate reads.
+        every = f"{posix(brief_dir(self.runs, story))}/{REVIEW_BRIEF}"
+        indexes = [(skill, folder, f"{posix(brief_dir(self.runs, story))}/{RULE_INDEXES}/{skill}.md", text)
+                   for skill, folder, text in rule_set_indexes(os.getcwd(), sets, SKILL_FOLDERS, holding)]
         if not dry:
             write_file(every, self.cases.told_to(self, REVIEW_PROCESS).value.rstrip() + "\n")
-        prompts = [(f"Review the change of backlog story {story} from the {name} perspective: apply the `{carrier}` "
-                    f"skill to the diff {self.evidence(story)}/story.diff, as *A review the runner started* in "
-                    f"{every} says. Its input beside the diff: the story and its epic (epic.md "
-                    f"beside it), {self.runs}/{story}/plan.md, tests.md and build.md, and the product and technical "
-                    f"description. Your report: {folder}/{name}.md. "
-                    f"{self.where_things_are(self.tools.tool_for(f'review:{name}', tool), story)}")
-                   for name, carrier in zip(names, carriers)]
+            for _skill, _folder, path, text in indexes:
+                write_file(path, text)
+        loaded = (f"with the rule sets {', '.join(f'`{s}`' for s in sets)} loaded beside it as their rule indexes — "
+                  f"{', '.join(path for _skill, _folder, path, _text in indexes)}: one line per rule, its id and its "
+                  f"words, and at the top `applies_to:`, the parts of a change the rule set is about — check each changed "
+                  f"file against the rule sets that apply to its part, a finding citing its rule as "
+                  f"`rule:<skill>/<slug>`; open a skill itself "
+                  f"({', '.join(f'`{folder}/`' for _skill, folder, _path, _text in indexes)}) only to understand one of "
+                  f"its rules; another skill's rule anchors nothing here"
+                  if sets
+                  else "with no rule set — no stage that writes the change carries a skill with rule ids — check the "
+                       "change against the project's written rules")
+        prompt = (f"Review the change of backlog story {story}: apply the `{REVIEW_SKILL.value}` skill, {loaded}, to the "
+                  f"diff {self.evidence(story)}/story.diff, as *A review the runner started* in {every} says; the "
+                  f"skill's report format is the one the gate reads.{sources} Its input beside the diff: the story and "
+                  f"its epic (epic.md beside it), {self.runs}/{story}/plan.md with its amendments.md, tests.md and "
+                  f"build.md, and the product and technical description. Your report: {report}. "
+                  f"{self.where_things_are(self.tools.tool_for(REVIEW_PROCESS, tool), story, unit=REVIEW_PROCESS)}")
         if dry:
-            for name, prompt in zip(names, prompts):
-                print(f"   would run (review:{name}): {prompt}")
+            print(f"   would run ({REVIEW_PROCESS}): {prompt}")
             return 0
-        refused = self.may_dispatch(story, "the reviews", count=len(names))
+        refused = self.may_dispatch(story, "the review")
         if refused == "budget":
-            return self.budget_note(story, "the reviews")
+            return self.budget_note(story, "the review")
         if refused == "stages":
-            err(f"factory: --max-stages {self.max_stages} reached before the reviews of {story} ({len(names)} process(es)).")
+            err(f"factory: --max-stages {self.max_stages} reached before the review of {story}.")
             return 4
         if isinstance(refused, int):
             return refused
         os.makedirs(folder, exist_ok=True)
         os.makedirs(self.evidence(story), exist_ok=True)
-        for old in glob.glob(f"{folder}/*.md"):           # a repeat round reviews today's change, never last round's
+        # a repeat round reviews today's change, never last round's — and keeps nothing of last round's findings
+        for old in glob.glob(f"{folder}/*.md") + glob.glob(f"{self.runs}/{story}/{KEPT_FILE}"):
             os.remove(old)
-        began = time.time()
-        raws = {}
-        used = {name: self.tools.tool_for(f"review:{name}", tool) for name in names}
-        for name in names:
-            self.journal_line(story, f"{utc()}\tstage-start\treview:{name}\ttool={used[name]}"
-                                     f"{self.tools.effort_field(used[name], f'review:{name}')}")
-            raws[name] = f"{self.evidence(story)}/review-{name}.{utc('%H%M%S')}.out"
-        codes: typing.Dict[str, int] = {}
-        threads = [threading.Thread(target=lambda n=name, p=prompt: codes.__setitem__(
-                       n, self.invoke(used[n], p, raws[n], f"review:{n}", story, count=False)))
-                   for name, prompt in zip(names, prompts)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        self.invocations += len(names)
-        seconds = int(time.time() - began)
-        for name in names:
-            self.processes.record_usage(story, f"review:{name}", used[name], raws[name], seconds)
-            self.journal_line(story, f"{utc()}\tstage-end\treview:{name}\texit={exit_field(codes.get(name, 1))}")
-            if not os.path.isfile(f"{folder}/{name}.md"):
-                err(f"factory: the {name} reviewer left no {folder}/{name}.md — the judge runs that pass itself and says so.")
+        self.reviewer(story, tool, prompt)
+        if self.sift_reviews(story):
+            gate_report = f"{self.runs}/{story}/.gate-reviews.txt"
+            print("   review: not in the review skill's format, back to the reviewer once")
+            self.reviewer(story, tool, prompt + (
+                f" The gate refused your report as not in the review skill's format ({gate_report}): write it again, "
+                f"in the skill's report format."))
+            self.sift_reviews(story)
         self.checkpoint()
         return 0
+
+    def reviewer(self, story: str, tool: str, prompt: str) -> None:
+        """The review process, one tool process, waited for — one window in the journal and in the usage, `review`."""
+        report = f"{self.runs}/{story}/reviews/{REVIEW_REPORT}.md"
+        used = self.tools.tool_for(REVIEW_PROCESS, tool)
+        began = time.time()
+        self.journal_line(story, f"{utc()}\tstage-start\t{REVIEW_PROCESS}\ttool={used}"
+                                 f"{self.tools.effort_field(used, REVIEW_PROCESS)}\tholder={self.holder}")
+        raw = f"{self.evidence(story)}/{REVIEW_PROCESS}.{utc('%H%M%S')}.out"
+        code = self.invoke(used, prompt, raw, REVIEW_PROCESS, story, count=False)
+        self.invocations += 1
+        self.processes.record_usage(story, REVIEW_PROCESS, used, raw, int(time.time() - began))
+        self.journal_line(story, f"{utc()}\tstage-end\t{REVIEW_PROCESS}\texit={exit_field(code)}")
+        if not os.path.isfile(report):
+            err(f"factory: the reviewer left no {report} — the judge runs its passes itself and says so.")
+
+    @decides("RUN-REVIEWS-1")
+    def sift_reviews(self, story: str) -> typing.List[str]:
+        """The gate keeps the review findings that hold (`GATE-REVIEW-ANCHORS`); the report it refused as not in the
+        review skill's format, which goes back to the reviewer once — empty where it refused none."""
+        if not self.gates.installed():
+            return []
+        os.makedirs(f"{self.runs}/{story}", exist_ok=True)
+        return refused_reviews(place("runs"), story) if self.gates.reviews(story) else []
 
     def verifier_window(self, story: str, tool: str, stages: typing.Sequence[str], dry: bool) -> int:
         """Judge and document in one tool process — never one process with the builder: the judge's independence
@@ -986,7 +1130,7 @@ class Run(ProfileSource):
                     f"`{self.py} {self.gate_rel} --story {story} --stage document --brief`.") if stage_of(Role.DELIVERS) in stages else ""
         prompt = (f"Carry out these stages of the delivery pipeline for backlog story {story}, one after another, in "
                   f"this one session: {', '.join(stages)}. {self.window_briefs(story, stages, dry)}{document} "
-                  f"{self.where_things_are(tool, story)}")
+                  f"{self.where_things_are(tool, story, unit='verifier')}")
         print(f"── stage {'+'.join(stages)}  (tool: {tool}, one shared context)")
         if dry:
             self.processes.dry_lines(tool, prompt, "verifier")
@@ -1040,9 +1184,14 @@ class Run(ProfileSource):
                 f"where the code before this story fails it, else its break under {self.runs}/{story}/breaks/ "
                 f"(`<Class>--<method>.patch`, the smallest change to the production code that turns it red).")
 
+    def gate_before(self, stage: str, story: str) -> int:
+        """The gate of <stage> before the stage runs (`--before`): it judges the stage's inputs — never the stage's own
+        hand-over, which is its output, whatever an earlier pass left of it — and opens a new pass of the stage."""
+        return self.gate(stage, story, before=True)
+
     def quiet_gate(self, stage: str, story: str) -> int:
         """A gate whose lines nobody reads — the runner asks it only whether a file already holds."""
-        with open(os.devnull, "w") as null:
+        with open_utf8(os.devnull, "w") as null:
             saved = sys.stdout, sys.stderr
             sys.stdout = sys.stderr = null
             try:
@@ -1051,7 +1200,8 @@ class Run(ProfileSource):
                 sys.stdout, sys.stderr = saved
 
     def run_one(self, story: str, tool: str, stage: str) -> int:
-        """One stage in a process of its own; 0 when it ran and its file stands, else the run's exit code."""
+        """One stage in a process of its own, a new session of its tool; 0 when it ran and its file stands, else the
+        run's exit code."""
         self.checkpoint()
         if not self.renew():
             err(f"factory: the checkout was taken over by another worker before stage '{stage}' — stopping.")
@@ -1091,10 +1241,11 @@ class Run(ProfileSource):
             print(f"factory: model.{tool}.{stage}: {requested} — {note}")
         self.gates.owned("start", stage, story)
         self.journal_line(story, f"{stage_started}\tstage-start\t{stage}\ttool={tool}{model_fields}"
-                                 f"{self.tools.effort_field(tool, stage)}")
+                                 f"{self.tools.effort_field(tool, stage)}\tholder={self.holder}")
         raw = f"{evidence}/{stage}.{utc('%H%M%S')}.out"
         began = time.time()
-        invoked = self.owned_invoke(story, stage, lambda: self.invoke(tool, self.prompt_for(stage, story), raw, stage, story))
+        invoked = self.owned_invoke(story, stage, lambda: self.invoke(tool, self.prompt_for(stage, story), raw, stage,
+                                                                       story))
         self.processes.record_usage(story, stage, tool, raw, int(time.time() - began))
         # recorded however the stage ended, as a shared window's: the files it made reach the story's commit
         self.gates.observe(story, Edge.END, stage)
@@ -1113,7 +1264,7 @@ class Run(ProfileSource):
             err(f"factory: stage '{stage}' produced no {artefact} — a stage is finished when its file exists.")
             return 1
         kept = f"{evidence}/{stage}.skeleton"
-        if os.path.isfile(kept) and read_bytes(kept) == read_bytes(artefact):
+        if os.path.isfile(kept) and read_raw(kept) == read_raw(artefact):
             err(f"factory: stage '{stage}' produced no {artefact} beyond the pipeline's skeleton — a stage is finished "
                 "when it wrote its file.")
             return 1
@@ -1165,7 +1316,7 @@ class Run(ProfileSource):
         began = time.time()
         self.gates.owned("start", "integrate", story)
         tool = self.tools.tool_for("integrate", tool)
-        self.journal_line(story, f"{utc()}\tstage-start\tintegrate\ttool={tool}")
+        self.journal_line(story, f"{utc()}\tstage-start\tintegrate\ttool={tool}\tholder={self.holder}")
         code = self.owned_invoke(story, "integrate", lambda: self.invoke(
             tool, self.integrate_prompt(story, conflicts, lost), raw, "integrate", story))
         self.processes.record_usage(story, "integrate", tool, raw, int(time.time() - began))
@@ -1199,6 +1350,9 @@ class Run(ProfileSource):
         with the run folder named absolutely and FACTORY_HOME naming this checkout; delivered, its worktree goes."""
         if dry:
             return self.run_stages(story, tool, start, dry)
+        code = self.take_pipeline()
+        if code:
+            return code
         # Several factories on one backlog (WP-93): the story is claimed on the remote before anything runs —
         # another factory's claim skips it, a branch rule or an id collision stops for a person.
         if claim_config_here(self.home):
@@ -1278,7 +1432,7 @@ class Run(ProfileSource):
 
     def request_env(self) -> typing.Dict[str, str]:
         env = self.home_env()
-        env.update(FACTORY_RUNNER_WORKER=self.worker, FACTORY_RUNNER_PIPELINE_SHA=self.pipeline_sha,
+        env.update(FACTORY_RUNNER_WORKER=self.worker,
                    FACTORY_RUNNER_PYTHON=self.py)
         return env
 
@@ -1299,15 +1453,11 @@ class Run(ProfileSource):
             self.queue().ended(request, code)
 
     def between_stages(self, story: str, tool: str) -> None:
-        """Before a stage of a story the runner runs alone: a `stop` — the run ends here, as after a TERM, the story
-        resumable —, then the requests that are not about it."""
+        """Before a stage of a story: `down` asked — the run ends here, as after a TERM, the story resumable —; then,
+        where the runner runs the story alone, the requests that are not about it."""
+        self.checkpoint()
         if self.options.child:
             return
-        if self.queue().take_stop():
-            with contextlib.suppress(OSError):         # a stop ends the factory: no later start runs the backlog
-                os.remove(self.backlog_file)
-            self.pending = 0
-            self.checkpoint()
         self.work_requests(tool, busy=(story,))
         self.profile()
 
@@ -1316,7 +1466,7 @@ class Run(ProfileSource):
         end = time.time() + interval
         while time.time() < end:
             self.sleep(min(2, max(0.1, end - time.time())))
-            if os.path.isfile(self.stop_file) or (self.lane and os.path.isfile(self.backlog_file) != self.backlog_seen):
+            if stop_record(self.stop_file, self.worker) is not None or (self.lane and os.path.isfile(self.backlog_file) != self.backlog_seen):
                 return
             with contextlib.suppress(OSError):
                 if self.queue().any_queued():
@@ -1335,6 +1485,9 @@ class Run(ProfileSource):
         """One request worked (`WorkRequestUseCase`): what it said and its exit — 0 when it is done (and gone), 3 when
         its skill asked a person (waiting), 1 when it failed (kept, `error:`)."""
         self.profile()
+        code = self.take_pipeline()
+        if code:
+            return RequestWorked(1, [])
         return self.cases.work_request(self, request_id, tool)
 
     def press(self, kind_name: str, fields: typing.Mapping[str, str], words: str, by: str) -> RequestFacts:
@@ -1351,7 +1504,7 @@ class Run(ProfileSource):
         is named: the unit is the process (`tool.builder`, `tool.verifier`), never a silent split."""
         if os.environ.get("FACTORY_TOOL_CMD") or tool == "stand-in":
             return 0
-        missing = [t for t in self.tools.tools_of_run(tool) if t not in TOOL or not shutil.which(TOOL[t].command[0])]
+        missing = [t for t in self.tools.tools_of_run(tool) if t not in TOOL or not which(TOOL[t].command[0])]
         if missing:
             err(f"factory: the run would start {', '.join(missing)}, which "
                 + ("is" if len(missing) == 1 else "are") + " no known tool or not on the PATH (tool / tool.<unit> in "
@@ -1387,19 +1540,11 @@ class Run(ProfileSource):
         """A request's process beside the stories of a parallel run, its lines named with the request's id."""
         print(f"══ request {request['id']}  ({request['kind']} {target_text(request)}, by {request.get('by', '?')})")
         flush()
-        process = subprocess.Popen(self.request_argv(request, tool), cwd=self.home, env=self.request_env(),
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        process = start_process(self.request_argv(request, tool), self.home, env=self.request_env(), stdout=PIPE,
+                                stderr=STDOUT)
 
         stream = typing.cast(typing.IO[bytes], process.stdout)    # a pipe: Popen was given one
-
-        def pump() -> None:
-            for line in iter(stream.readline, b""):
-                sys.stdout.write(f"[request {request['id']}] "
-                                 f"{line.decode('utf-8', errors='replace').rstrip(chr(13) + chr(10))}\n")
-                sys.stdout.flush()
-        thread = threading.Thread(target=pump, daemon=True)
-        thread.start()
-        return ChildProcess(process, thread)
+        return ChildProcess(process, pumped(stream, f"[request {request['id']}] ", sys.stdout))
 
     def start_child(self, story: str, tool: str, start: str) -> ChildProcess:
         """One story's run as a runner process of its own — the same worker on the claim, the run's pipeline hash —
@@ -1409,19 +1554,27 @@ class Run(ProfileSource):
                 "--builder", options.builder, "--verifier", options.verifier]
         argv += ["--max-stages", str(options.max_stages)] if options.max_stages else []
         argv += ["--story-budget", str(options.story_budget)] if options.story_budget else []
-        env = dict(os.environ, FACTORY_RUNNER_WORKER=self.worker, FACTORY_RUNNER_PIPELINE_SHA=self.pipeline_sha)
+        env = child_environment({"FACTORY_RUNNER_WORKER": self.worker})
         flush()
-        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        process = start_process(argv, stdout=PIPE, stderr=STDOUT, env=env)
 
         stream = typing.cast(typing.IO[bytes], process.stdout)    # a pipe: Popen was given one
+        return ChildProcess(process, pumped(stream, f"[{story}] ", sys.stdout))
 
-        def pump() -> None:
-            for line in iter(stream.readline, b""):
-                sys.stdout.write(f"[{story}] {line.decode('utf-8', errors='replace').rstrip(chr(13) + chr(10))}\n")
-                sys.stdout.flush()
-        thread = threading.Thread(target=pump, daemon=True)
-        thread.start()
-        return ChildProcess(process, thread)
+
+def pumped(stream: typing.IO[bytes], prefix: str, shown: typing.TextIO) -> threading.Thread:
+    """A child's lines, each named with <prefix>, onto <shown> — the stream the runner's own lines go to when the child
+    starts, held by the thread. Never `sys.stdout` as the thread finds it: the runner answers the cli's questions in its
+    own process with `sys.stdout` redirected for the answer (WP-197), and a child's line written meanwhile would land in
+    that answer instead of the log."""
+
+    def pump() -> None:
+        for line in iter(stream.readline, b""):
+            shown.write(f"{prefix}{line.decode('utf-8', errors='replace').rstrip(chr(13) + chr(10))}\n")
+            shown.flush()
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    return thread
 
 
 TOOL_SKILL_DIRS = tuple(tool.skills for tool in TOOLS)
@@ -1430,7 +1583,7 @@ TOOL_SKILL_DIRS = tuple(tool.skills for tool in TOOLS)
 class ChildProcess(Child):
     """A story's or a request's process beside a parallel run, its lines pumped to the runner's."""
 
-    def __init__(self, process: "subprocess.Popen[bytes]", pump: threading.Thread) -> None:
+    def __init__(self, process: "Process[bytes]", pump: threading.Thread) -> None:
         self.process = process
         self.pump = pump
 
@@ -1440,8 +1593,3 @@ class ChildProcess(Child):
         self.pump.join()
         return self.process.returncode
 
-
-# --- the run's start ---------------------------------------------------------------------------------------------
-def read_bytes(path: str) -> bytes:
-    with open(path, "rb") as handle:
-        return handle.read()

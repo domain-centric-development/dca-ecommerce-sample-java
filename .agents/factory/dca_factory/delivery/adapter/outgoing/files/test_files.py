@@ -10,12 +10,13 @@ import typing
 from .hand_over_patterns import CRITERION, MAPPING_ROW, SELECTOR
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
+from .....sharedkernel.adapter.outgoing.platform.files import read_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import posix, relative
 from ....domain.model.story_words import Place, ScenarioKey, Selector
 from ....domain.model.suite_run import CommandKey
-from ....domain.model.test_facts import MappedTest, TestLocation, TitleCheck
+from ....domain.model.test_facts import MappedTest, TestLocation
 from ....domain.model.story_state import Detail
 from ..stack.commands import command_for
-from ..stack.test_reports import display_name_of, unescape_literal
 from ....application.shared.stage_tests import StageTests
 
 Mapping = typing.Dict[str, typing.List[str]]
@@ -80,14 +81,13 @@ def in_package(paths: typing.List[str], cls: str) -> typing.List[str]:
     if not any(declared.values()):
         return paths                          # nothing declares a package: a module path, or a stack without one
     return [path for path in paths if declared[path] == wanted
-            or (declared[path] is None and wanted.replace(".", "/") in path.replace(os.sep, "/"))]
+            or (declared[path] is None and wanted.replace(".", "/") in posix(path))]
 
 
 def contains(path: str, needle: str) -> bool:
     """Whether a source file mentions the identifier. Unreadable (binary) files do not."""
     try:
-        with open(path, encoding="utf-8") as handle:
-            return needle in handle.read()
+        return needle in read_utf8(path)
     except (UnicodeDecodeError, OSError):
         return False
 
@@ -139,7 +139,7 @@ def locate_tests(cwd: str, mapping: typing.Mapping[str, typing.Sequence[str]]
         for name in files:
             full = os.path.join(root, name)
             sources.setdefault(os.path.splitext(name)[0], []).append(full)
-            stem = os.path.splitext(os.path.relpath(full, cwd))[0].replace(os.sep, "/")
+            stem = os.path.splitext(relative(full, cwd))[0]
             by_path.setdefault(stem, []).append(full)
     located: typing.Dict[str, str] = {}
     looked = []
@@ -155,11 +155,11 @@ def locate_tests(cwd: str, mapping: typing.Mapping[str, typing.Sequence[str]]
                 found = module_files(by_path, cls, method)
                 shape = "the module path"
             if found:
-                # with `/` on every platform: the changed-files records and the hand-overs name paths that way
-                located[selector] = os.path.relpath(found[0], cwd).replace(os.sep, "/")
+                # the changed-files records and the hand-overs name paths with `/`
+                located[selector] = relative(found[0], cwd)
             looked.append(TestLocation(
                 ScenarioKey(key), Selector(selector), Place(located[selector]) if found else None,
-                Place(os.path.relpath(candidates[0], cwd)) if candidates and not found else None, Detail(shape)))
+                Place(relative(candidates[0], cwd)) if candidates and not found else None, Detail(shape)))
     return located, tuple(looked)
 
 
@@ -207,32 +207,19 @@ def scenario_titles(body: str) -> typing.Dict[str, str]:
     return titles
 
 
-def carries_title(path: str, method: str, title: str) -> bool:
-    """The test is reported under the title: its display name where the declaration gives one, else a string
-    literal that is the title — never the words somewhere in a comment or another test."""
-    display = display_name_of(path, method)
-    if display is not None:
-        return display == title
-    text = read_text(path) if os.path.isfile(path) else ""
-    return any(unescape_literal(m.group(2)) == title
-               for m in re.finditer(r"""(["'`])((?:\\.|(?!\1).)*)\1""", text))
-
-
-def mapped_tests(cwd: str, profile: typing.Mapping[str, typing.Any], body: str,
+def mapped_tests(profile: typing.Mapping[str, typing.Any], body: str,
                  mapping: typing.Mapping[str, typing.Sequence[str]],
                  located: typing.Mapping[str, str]) -> typing.Tuple[MappedTest, ...]:
-    """The tests table's rows as the test-design checks read them: each test's file, the command that runs it, and an
-    end-user test's title check."""
+    """The tests table's rows as the test-design checks read them: each test's file, the command that runs it, and the
+    title an end-user test is reported under — its scenario's; whether the report names it so is the report's to say,
+    after the run."""
     titles = scenario_titles(body)
     rows = []
     for key, selectors in mapping.items():
         for selector in selectors:
             path = located.get(selector)
             command = command_for(profile, path)[0] if path else None
-            title = None
-            if path and command in ("e2eTest", "test.journey") and key in titles:
-                carries = carries_title(os.path.join(cwd, path), selector.split("#", 1)[-1], titles[key])
-                title = TitleCheck(Detail(titles[key]), carries)
+            title = Detail(titles[key]) if path and command in ("e2eTest", "test.journey") and key in titles else None
             rows.append(MappedTest(ScenarioKey(key), Selector(selector), Place(path) if path else None,
                                    CommandKey(command) if command else None, title))
     return tuple(rows)
@@ -261,4 +248,4 @@ class StageTestFiles(StageTests):
 
     def mapped(self, body: str, mapping: typing.Mapping[str, typing.Sequence[str]],
                located: typing.Mapping[str, str]) -> typing.Tuple[MappedTest, ...]:
-        return mapped_tests(self._cwd, self._profile, body, mapping, located)
+        return mapped_tests(self._profile, body, mapping, located)

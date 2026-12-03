@@ -11,7 +11,9 @@ import typing
 from ....building_blocks import DomainService, Value
 from ..model.jump import RuleId
 from ..model.stack_profile import SkillName
-from ..model.stage import HandOver, Stage, StageName, StageText, StoryKind, Window
+from ..model.reach import ShellHead
+from ..model.stage import (Elsewhere, HandOver, HandOverField, RefusalClass, Stage, StageName, StageText, StoryKind,
+                           Window)
 from ..model.story_words import Place
 from ..model.workflow import Workflow
 from ..model.workflow_rule import OutcomeState, ProcessName, RulePart, RuleText, WorkflowRule
@@ -47,6 +49,21 @@ class Measure(Value):
     refused: typing.Optional[RuleText]
 
 
+#: How a tool holds a command to the shell a run has — said wherever the shell is offered, the prompt and the brief.
+SHELL_CHECKED = ("One plain command per call, from where you work, with paths inside the project: the tool checks every "
+                 "part of a command — a pipe into another command, `&&`, a loop, a variable or `$(…)`, a redirect, a "
+                 "script on stdin, an absolute path — and refuses what is not listed before it runs, a turn spent. "
+                 "Change files with the editor tools; read with Read, list with Glob, search with Grep.")
+
+
+class Way(Value):
+    """Where the stage table sends a refusal class for the brief's story: a stage, or nobody's — a person (`to` None)."""
+
+    refusal: RefusalClass
+    meaning: StageText
+    to: typing.Optional[StageName]
+
+
 class Brief(Value):
     stage: StageName
     kind: StoryKind
@@ -65,6 +82,14 @@ class Brief(Value):
     #: the gate rules every gate of the story's kind holds it to — preconditions the stage's own work rarely decides,
     #: named by their ids alone and left out of <measured>
     held_everywhere: typing.Tuple[RuleId, ...] = ()
+    #: the stage table's shell for the stage, beside the gate, the cli and the profile's commands
+    shell: typing.Tuple[ShellHead, ...] = ()
+    #: the refusal classes the stage may name, and where the table sends each for the story's kind
+    ways: typing.Tuple[Way, ...] = ()
+    #: the refusal classes the table sends to this stage for the story's kind
+    taken: typing.Tuple[Way, ...] = ()
+    #: the fields of its hand-over's block, as the stage table declares them
+    carries: typing.Tuple[HandOverField, ...] = ()
 
     @property
     def said(self) -> StageText:
@@ -118,7 +143,25 @@ class StageBrief(DomainService):
                            if i in held),
                      tuple(Measure(r.id, r.when, refused_by(r)) for r in measured if r.id not in everywhere),
                      tuple(carriers),
-                     tuple(r.id for r in measured if r.id in everywhere))
+                     tuple(r.id for r in measured if r.id in everywhere),
+                     self._workflow.shell((stage,)), self._ways(found, kind), self._taken(found, kind),
+                     found.carries if found.hand_over is not None else ())
+
+    def _ways(self, stage: Stage, kind: StoryKind) -> typing.Tuple[Way, ...]:
+        """The classes <stage> may name — its own, and every class the table routes to no stage, which any stage may
+        name — each with where the table sends it for <kind>; none for a workflow that routes no class."""
+        if self._workflow.routing is None:
+            return ()
+        named = list(stage.raises) + [r for r in RefusalClass if self._workflow.elsewhere(r) is not None
+                                      and r not in stage.raises]
+        return tuple(Way(r, self._workflow.meaning(r) or StageText(""),
+                         self._workflow.taker(kind, r)
+                         or (stage.name if self._workflow.elsewhere(r) is Elsewhere.ROUND else None)) for r in named)
+
+    def _taken(self, stage: Stage, kind: StoryKind) -> typing.Tuple[Way, ...]:
+        """The classes the table sends to <stage> for <kind> — what a round sent here names."""
+        return tuple(Way(t.refusal, self._workflow.meaning(t.refusal) or StageText(""), stage.name)
+                     for t in stage.takes if kind in t.kinds)
 
     def told_to(self, process: ProcessName, rules: typing.Sequence[WorkflowRule]) -> StageText:
         """What a process beside the stages is told — the reviewers: the told rules that name it, and nothing else of
@@ -132,7 +175,7 @@ class StageBrief(DomainService):
         """What every stage is told, for a session that works no stage — a request: every stage's frame with the told
         rules of <rules> that name no stage and no kind, then those no frame places."""
         held = {r.id: r for r in rules if r.part is RulePart.TOLD and r.in_force and r.told is not None
-                and not r.stages and not r.kinds}
+                and not r.stages and not r.kinds and not r.processes}
         placed = {r.id for r in rules if r.part is RulePart.TOLD}
         frame = self._workflow.every_stage
         parts: typing.List[str] = []
@@ -209,8 +252,9 @@ def rest_text(rule: WorkflowRule) -> StageText:
 
 
 def holds(rule: WorkflowRule, stage: StageName, kind: StoryKind) -> bool:
-    """A rule holds at <stage> for <kind> unless it names other stages or other kinds."""
-    return (not rule.stages or stage in rule.stages) and (not rule.kinds or kind in rule.kinds)
+    """A rule holds at <stage> for <kind> unless it names other stages or other kinds — or names only processes beside
+    the stages (the reviewers), which are told it on their own (`told_to`)."""
+    return (stage in rule.stages if rule.stages else not rule.processes) and (not rule.kinds or kind in rule.kinds)
 
 
 def written(brief: Brief, told: StageText, every_stage: typing.Optional[Place] = None) -> StageText:
@@ -229,6 +273,7 @@ def written(brief: Brief, told: StageText, every_stage: typing.Optional[Place] =
         lines += [f"- {c.role.value}: the `{c.skill.value}` skill" for c in brief.carriers]
         lines.append("")
     lines += ["## What you do", "", told.value, ""]
+    lines += [part.value for part in (block_said(brief), shell_said(brief), ways_said(brief)) if part.value]
     if brief.measured or brief.held_everywhere:
         lines += ["## What the gate holds you to", ""]
         lines += [f"- `{m.rule.value}` — when: {m.when.value}" + (f"; refused: {m.refused.value}" if m.refused else "")
@@ -243,3 +288,75 @@ def written(brief: Brief, told: StageText, every_stage: typing.Optional[Place] =
 
 def refused_by(rule: WorkflowRule) -> typing.Optional[RuleText]:
     return next((o.said for o in rule.outcomes if o.state is OutcomeState.FAIL), None)
+
+
+#: What each field of a hand-over's block holds, in the words a stage reads.
+FIELD_SAID = {
+    HandOverField.BRIEF: "`brief: <digest>` — the digest the brief you were given ends with; the runner writes it, keep it",
+    HandOverField.NEEDS_HUMAN: "`needs_human:` — a `- <story>-<nn>` line per decision record you wrote and stop for; "
+                               "empty while you ask nobody",
+    HandOverField.CONTRADICTION: "`contradiction: <what cannot all hold>` — only where the specification contradicting "
+                                 "itself is why you ask",
+    HandOverField.APPLIED: "`applied:` — a `- <story>-<nn>` line per answered record you applied, beside where your "
+                           "file says how",
+    HandOverField.BACK: "`back: <class>` — the refusal class of a finding the stage table sends elsewhere (below); "
+                        "empty otherwise",
+    HandOverField.VERDICT: "`verdict: pass | changes-requested | story-conflict` — exactly one",
+    HandOverField.CAUSES: "`causes:` — a `- <why the failure could happen, and where it is fixed>` line per fix of a round",
+    HandOverField.DOCUMENTS: "`documents:` — an indented `<path from the project root>: <the file read or the command "
+                             "run to verify it>` line per document updated; `none: <what you read>` where nothing needed "
+                             "updating",
+    HandOverField.UNDOCUMENTED: "`undocumented:` — an indented `<term>: <what it waits for>` line per proposed term left "
+                                "out of a glossary, the term as the plan wrote it",
+}
+
+
+def block_said(brief: Brief) -> StageText:
+    """The fields the stage's hand-over carries in its block — from the stage table, the one place that says them."""
+    if not brief.carries:
+        return StageText("")
+    return StageText("\n".join(["## Your hand-over's block", "",
+                                 "Your hand-over begins with its block — front matter between two `---` lines, which the "
+                                 "skeleton writes with every field empty. The factory reads these fields and nothing "
+                                 "else of your file: a fact said only in prose is a fact nobody reads. An absent "
+                                 "field is empty; write no field that is not listed.", ""]
+                                + [f"- {FIELD_SAID[field]}" for field in brief.carries] + [""]))
+
+
+def shell_said(brief: Brief) -> StageText:
+    """The shell the stage has, as the stage table gives it — the same rows its tool's allow-list is written from."""
+    if not brief.shell:
+        return StageText("")
+    return StageText("\n".join(["## The shell you have", "",
+                                 "Beside the gate, the cli and the profile's commands as the prompt names them: "
+                                 + ", ".join(f"`{head.value}`" for head in brief.shell)
+                                 + " — each with any arguments after it. " + SHELL_CHECKED, ""]))
+
+
+def ways_said(brief: Brief) -> StageText:
+    """Where a finding the stage cannot settle goes, and what a round sent here asks — each class where the stage
+    table routes it for the story's kind, never a stage the stage chooses."""
+    lines: typing.List[str] = []
+    if brief.ways:
+        lines += ["## Where a finding goes", "",
+                  "A finding whose class goes to another stage is never settled here: write it in your hand-over — "
+                  "what, where, why, how you showed it — with `back: <class>` in its block, and stop that work; the run "
+                  "counts a round and sends the story where the stage table routes the class for this story's kind." + (
+                      " In a session carrying the stage it goes to, take that stage again in this session, its gate "
+                      "included, then go on — the run checks it." if brief.window is not None else ""), ""]
+        for way in brief.ways:
+            if way.to is None:
+                where = "a person: a decision record, named in the block's `needs_human:` — only a decision goes to a person"
+            elif way.to == brief.stage:
+                where = "this stage: settle it here, no `back:`"
+            else:
+                where = f"the {way.to.value} stage"
+            lines.append(f"- `{way.refusal.value}` — {way.meaning.value} → {where}")
+        lines.append("")
+    if brief.taken:
+        lines += ["## A round sent here", "",
+                  "A hand-over the prompt names says `back: <class>` in its block for a class the stage table sends here: fix "
+                  "exactly the findings of that class it names, nothing else.", ""]
+        lines += [f"- `{way.refusal.value}` — {way.meaning.value}" for way in brief.taken]
+        lines.append("")
+    return StageText("\n".join(lines))

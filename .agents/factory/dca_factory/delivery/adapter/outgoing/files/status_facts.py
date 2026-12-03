@@ -12,18 +12,22 @@ import re
 import typing
 
 from ..pipeline.stage_rows import all_stages, stage_course, stage_windows, stage_order
+from .change_sets import read_view
 from .findings_files import classed_rows, finding_records, findings_path, FINDINGS_FILE
-from .story_layout import delivered_on, find_story, story_kind
-from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir, place, read_profile, resolve_profile, shown
+from .skill_rules import skill_rules
+from .story_layout import delivered_on, find_story, story_kind, StoryIndex
+from .....sharedkernel.adapter.outgoing.profile.profile_files import journal_in, evidence_dir, read_profile, resolve_profile, shown
 from .decision_record_files import decision_files, records_of
+from ....application.shared.decision_record_repository import DecisionFile
 from ....application.profile.profile_rules import perspectives_of
 from ..tools.agents import TOOLS
 from ..tools.streams import follow_lines, READERS, session_reader, session_usage_allowed, stream_parts, WINDOWS
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import MarkdownError, read_front_matter, read_text
+from .....sharedkernel.adapter.outgoing.platform.files import open_raw, read_utf8
 from ..claims.remote_claims import cached_claims
 from ..claims.checkout_claim import claim_path, listener_line, read_claim
 from ..git.checkout import Checkouts
-from .usage_files import resolve_window
+from .usage_files import current_usage_lines, resolve_window
 from .run_marks import running_stages, story_title
 from .journal_files import flaky_tests
 from ....application.status.texts import parse_time
@@ -45,7 +49,7 @@ GateError = MarkdownError
 
 Facts = typing.Dict[str, typing.Any]
 #: Records as the contract reads them: one tuple per record.
-Records = typing.List[typing.Tuple[typing.Any, ...]]
+Records = typing.List[DecisionFile]
 
 def duplicate_pipeline_note(cwd: str) -> typing.Optional[str]:
     """A session sees the person's plugins as well as the project's skills. With the dca-factory plugin
@@ -57,8 +61,7 @@ def duplicate_pipeline_note(cwd: str) -> typing.Optional[str]:
     for settings in (os.path.join(home, "settings.json"), os.path.join(cwd, ".claude", "settings.json"),
                      os.path.join(cwd, ".claude", "settings.local.json")):
         try:
-            with open(settings, encoding="utf-8") as handle:
-                enabled = (json.load(handle) or {}).get("enabledPlugins") or {}
+            enabled = (json.loads(read_utf8(settings)) or {}).get("enabledPlugins") or {}
         except (OSError, ValueError):
             continue
         if any(str(key).startswith("dca-factory@") and value for key, value in enabled.items()):
@@ -81,7 +84,7 @@ def activity_logs(cwd: str, owner: str, since: typing.Optional[datetime.datetime
 def last_tool_call(path: str) -> str:
     """`Name: first words of its input` of the newest tool call in a Claude or Codex session log."""
     try:
-        with open(path, "rb") as handle:
+        with open_raw(path) as handle:
             handle.seek(max(0, os.path.getsize(path) - 262144))
             lines = handle.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
@@ -133,13 +136,14 @@ def age_text(seconds: int) -> str:
 
 def journal_timeline(runs: str, story_id: str) -> typing.List[typing.Tuple[datetime.datetime, str, str, Facts]]:
     """[(time, kind, stage, fields)] of a story's journal, by time — a union merge interleaves lines."""
-    journal = os.path.join(evidence_dir(runs, story_id), "journal.tsv")
+    journal = journal_in(evidence_dir(runs, story_id))
     if not os.path.isfile(journal):
         return []
     events: typing.List[typing.Tuple[datetime.datetime, str, str, Facts]] = []
     # A union merge can hold one window twice — read on one branch, still pending on the other: the read
     # one first, so the pending one is the duplicate that is skipped.
-    for line in sorted(read_text(journal).splitlines(), key=lambda l: ("log=" in l or "session=" in l)):
+    for line in sorted(current_usage_lines(read_text(journal).splitlines()),
+                       key=lambda l: ("log=" in l or "session=" in l)):
         parts = line.split("\t")
         moment = parse_time(parts[0]) if len(parts) >= 3 else None
         if moment is None:
@@ -298,6 +302,13 @@ class StatusFactFiles(StatusFacts):
                  checkouts: Checkouts) -> None:
         self._cwd, self._epics, self._runs, self._schedule = cwd, epics, runs, schedule
         self._checkouts = checkouts
+        self._index: typing.Optional[StoryIndex] = None
+
+    def index(self) -> StoryIndex:
+        """The stories by id, listed once for this status — every lookup it makes goes through it."""
+        if self._index is None:
+            self._index = StoryIndex(self._epics)
+        return self._index
 
     def now(self) -> datetime.datetime:
         return datetime.datetime.now(datetime.timezone.utc)
@@ -321,16 +332,16 @@ class StatusFactFiles(StatusFacts):
         return list(decision_files(self._cwd))
 
     def has_journal(self, story_id: str) -> bool:
-        return os.path.isfile(os.path.join(evidence_dir(self._runs, story_id), "journal.tsv"))
+        return os.path.isfile(journal_in(evidence_dir(self._runs, story_id)))
 
     def flaky_tests(self, story_id: str) -> typing.List[str]:
         return list(flaky_tests(self._runs, story_id))
 
-    def story_signals(self, story_id: str, records: Records, body: str) -> Facts:
-        return story_signals(self._runs, story_id, records, body)
+    def story_signals(self, story_id: str, path: typing.Optional[str], records: Records, body: str) -> Facts:
+        return story_signals(self._runs, story_id, path, records, body)
 
     def running_stages(self) -> typing.List[typing.Tuple[str, str, str]]:
-        return running_stages(self._runs)
+        return [(mark.story, mark.stage, mark.since) for mark in running_stages(self._runs)]
 
     def shared_windows(self) -> typing.Mapping[str, typing.Tuple[str, ...]]:
         return stage_windows()
@@ -386,19 +397,19 @@ class StatusFactFiles(StatusFacts):
         return finding_records(self._epics)
 
     def perspectives(self, profile: typing.Dict[str, str]) -> typing.List[typing.Tuple[str, str]]:
-        return perspectives_of(profile)
+        return perspectives_of(profile, set(skill_rules(self._cwd)))
 
     def foreign_claims(self) -> typing.List[Facts]:
-        return foreign_claim_facts(self._epics, self._runs)
+        return foreign_claim_facts(self._epics, self._runs, self.index())
 
     def shown(self, path: str) -> str:
         return shown(path)
 
     def names_story(self, word: str) -> bool:
-        return names_story(word)
+        return names_story(word, self.index())
 
 
-def foreign_claim_facts(epics: str, runs: str) -> typing.List[Facts]:
+def foreign_claim_facts(epics: str, runs: str, index: typing.Optional[StoryIndex] = None) -> typing.List[Facts]:
     """The claims other factories hold, as the last fetch saw them (no fetch here — a session's start and the cockpit
     stay quick and offline), each with this checkout's story under its id: `here`, its `own_epic` and `own_title`."""
     found = []
@@ -407,7 +418,7 @@ def foreign_claim_facts(epics: str, runs: str) -> typing.List[Facts]:
             continue
         entry = dict(c, story=story, here=False, own_epic="", own_title="")
         try:
-            path = find_story(epics, story)
+            path = find_story(epics, story, index)
         except GateError:
             found.append(entry)
             continue
@@ -431,14 +442,15 @@ def correction_code(answer: typing.Any) -> typing.Optional[str]:
     return match.group(1).lower() if match and match.group(1).lower() in REASON_CODES else "uncoded"
 
 
-def story_signals(runs: str, story_id: str, records: typing.Sequence[typing.Any], body: str) -> Facts:
+def story_signals(runs: str, story_id: str, story_path: typing.Optional[str], records: typing.Sequence[typing.Any],
+                  body: str) -> Facts:
     """WP-148 B/C: the raw facts of one story the bench aggregates — questions the stages asked and how many a person
     answered, the story's assumptions open and answered, what the plan left open, each named rule's verdict at the
     test gate, the judge's confirmed findings by perspective and domain code, the acceptance corrections by reason
     code. Counted, never rated. What a gate decided is read from the journal alone (WP-150): a fact no gate recorded
     is None — "not recorded", never 0. `tested`: whether a gate of a stage that runs a story's tests red ever ran —
     a story without one (a task, an adopted story) has no rules to measure (WP-176)."""
-    questions = [(front, state) for _p, front, _b, state, _a in records if not is_acceptance(front)]
+    questions = [(r.front, r.state) for r in records if not is_acceptance(r.front)]
     lines = [l.strip()[1:].strip().lower() for l in section_of(body, "assumptions") or [] if l.strip().startswith(("-", "*"))]
     events = journal_events(runs, story_id)
     plan = latest_signal(events, "plan")
@@ -456,7 +468,7 @@ def story_signals(runs: str, story_id: str, records: typing.Sequence[typing.Any]
             domain[fields["code"]] = domain.get(fields["code"], 0) + 1
     # the classes as the story's findings.md keeps them — the judge's from delivery, a request's once (WP-223):
     # the one place every reader takes them from
-    classes = story_classes(story_id)
+    classes = story_classes(story_path) if story_path else {}
     verdicts = [e for e in events if e["kind"] == "signal" and e["name"] == "judge" and e["fields"].get("weighed")]
     outcomes: typing.Dict[str, int] = {}
     outcome_by: typing.Dict[str, typing.Dict[str, int]] = {}
@@ -467,8 +479,9 @@ def story_signals(runs: str, story_id: str, records: typing.Sequence[typing.Any]
             per = outcome_by.setdefault(event["name"], {})
             per[outcome] = per.get(outcome, 0) + 1
     corrections: typing.Dict[str, int] = {}
-    for _p, front, _b, state, answer in records:
-        code = correction_code(answer.get("answer")) if is_acceptance(front) and DecisionState(state).answered else None
+    for record in records:
+        code = correction_code(record.answer.get("answer")) \
+            if is_acceptance(record.front) and DecisionState(record.state).answered else None
         if code:
             corrections[code] = corrections.get(code, 0) + 1
     red = {s.name for s in all_stages() if s.red}
@@ -492,17 +505,10 @@ def story_signals(runs: str, story_id: str, records: typing.Sequence[typing.Any]
                 outcomes=outcomes, outcome_by=outcome_by, classes=classes or None)
 
 
-def story_classes(story_id: str) -> typing.Dict[str, int]:
-    """{target/type: rows} of the story's findings.md rows with a class — none where the story has none."""
-    epics = place("epics")
-    try:
-        path = find_story(epics, story_id)
-    except (GateError, OSError):
-        return {}
-    if not path:
-        return {}
+def story_classes(story_path: str) -> typing.Dict[str, int]:
+    """{target/type: rows} of the findings.md rows with a class of the story at <story_path> — none where it has none."""
     found: typing.Dict[str, int] = {}
-    for _row, kind in classed_rows(findings_path(path)):
+    for _row, kind in classed_rows(findings_path(story_path)):
         name = f"{kind.target.value}/{kind.type.value}"
         found[name] = found.get(name, 0) + 1
     return found
@@ -522,7 +528,7 @@ def acceptance_figures(records: typing.Sequence[typing.Any]) -> typing.Optional[
     """WP-190 D: how a story's acceptances went — the seconds from asking to the answer, summed over its answered
     acceptances (None while none is answered), the last outcome (`accepted`, `correction`, or `open` while one waits)
     and how many were corrections. None for a story nobody was asked to accept."""
-    asked = [(front, state, answer) for _p, front, _b, state, answer in records if is_acceptance(front)]
+    asked = [(r.front, r.state, r.answer) for r in records if is_acceptance(r.front)]
     if not asked:
         return None
     waited, corrections, outcome = None, 0, "open"
@@ -544,12 +550,9 @@ def acceptance_figures(records: typing.Sequence[typing.Any]) -> typing.Optional[
 def changed_production(runs: str, story_id: str) -> typing.List[str]:
     """The production files the story changed — its story-level record, tests and the pipeline's own files left out:
     what another story's change of the same files within a while counts as rework."""
-    path = os.path.join(evidence_dir(runs, story_id), "changed.txt")
-    if not os.path.isfile(path):
-        return []
+    change = read_view(os.path.join(evidence_dir(runs, story_id), "changed.txt"))
     found = []
-    for line in read_text(path).splitlines():
-        rel = line.split("\t", 1)[-1].strip() if "\t" in line else ""
+    for rel in (p.value for p in (change.places() if change is not None else ())):
         segments = rel.split("/")
         if rel and CODE_FILE.search(segments[-1]) and not TEST_FILE.search(segments[-1]) \
                 and not any(TEST_DIR.search(segment) for segment in segments[:-1]):

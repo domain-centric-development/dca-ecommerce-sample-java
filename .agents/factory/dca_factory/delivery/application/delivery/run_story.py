@@ -9,18 +9,20 @@ import typing
 
 from ....building_blocks import UseCase
 from ...domain.model.jump import Jumped, Next, RestartReason, Restarted, RuleId, Target
-from ...domain.model.stage import Role, StageName, StoryKind, Trait, Window
+from ...domain.model.stage import RefusalClass, Role, StageName, StoryKind, Trait, Window
 from ...domain.model.refusal_history import Repetition
 from ...domain.model.route import Around, Move
 from ...domain.model.judge_rows import weighed
 from ...domain.model.story_state import Judged, Rounds
+from ...domain.service.backlog_checks import REVIEW
+from ..shared.reread_journal import Reread
 from ..shared.run_lines import RunLines
 from ..shared.run_outcome import GateOutcome, RunOutcome
 from ..shared.stage_steps import StageSteps
 from ..shared.story_run_journal import StoryRunJournal
 from .check_stage import refusing
 from .pipeline_rules import decides, jump
-from .pipeline_workflow import role_of, workflow
+from ..shared.pipeline_workflow import role_of, workflow
 
 
 #: What one pass of the route ends with: the run's exit, or the stage a round runs the story again from.
@@ -99,6 +101,7 @@ class RunStoryUseCase(RunStoryInputPort):
         stale = workflow().red_check(kind, start, jump("RUN-ROUTE-5"))
         if not dry and stale is not None and stale.stage is not None and self._journal.red_stale(story, start):
             start = stale.stage
+            resume.gate_first = False           # the tests changed under their red proof: the stage records them anew
             self._journal.restarted(story, Restarted(start, stale.rule, RestartReason.TEST_CHANGED))
         ran: typing.List[str] = []
         for step in workflow().steps(kind, start, command.shared):
@@ -110,8 +113,12 @@ class RunStoryUseCase(RunStoryInputPort):
                 continue
             if Around.GATE_BEFORE in step.around:
                 self._lines.out(f"── gate {stage}")
-                if self._steps.gate(stage, story) is not GateOutcome.PASSED:
+                if self._steps.gate_before(stage, story) is not GateOutcome.PASSED:
+                    reread = self._reread(story, step.stage)
+                    if reread is not None:
+                        return reread
                     self._lines.err(f"factory: gate '{stage}' refused the story. Fix it before the stage runs.")
+                    self._name_refusal(story, step.stage)
                     return RunOutcome.FAILED
             if step.move is Move.BUILDER:
                 built = self._builder(command, kind, step.stage, resume)
@@ -122,28 +129,30 @@ class RunStoryUseCase(RunStoryInputPort):
             if step.move is Move.CARRIED:
                 ran.append(stage)
                 continue
-            # The reviews come before the judge: one process per perspective, at once.
+            # The review reads the built change before tidy (before the judge where the kind runs no tidy): one process,
+            # the project's rule sets — the skills with rule ids the stages that write the change carry — loaded in it.
             if Around.REVIEWS in step.around:
                 reviewed = self._steps.reviews(story, dry)
                 if reviewed is not RunOutcome.RAN_THROUGH:
                     return reviewed
             # The verifier runs where the judge would; resumed at the document stage alone it runs in its own context.
             if step.move is Move.VERIFIER:
-                verified = self._verifier(command, kind)
+                verified = self._verifier(command, kind, resume)
                 if verified is not RunOutcome.RAN_THROUGH:
                     return verified
                 ran += [name.value for name in workflow().window(kind, Window.VERIFIER)]
                 break
             artefact, holds = self._journal.artefact(story, stage), self._journal.holds(story, stage)
-            # Resumed at a gated stage whose file exists: the gate decides first, on today's tree.
-            if resume.gate_first and step.stage == start and not dry and step.stage != role_of(Role.DELIVERS) \
+            # Resumed at a gated stage whose file exists: the gate decides first, on today's tree — and for each stage
+            # after it while the gates pass.
+            if resume.gate_first and not dry and step.stage != role_of(Role.DELIVERS) \
                     and Around.GATE_AFTER in step.around and holds:
-                resume.gate_first = False
                 self._lines.out(f"── gate {stage}  (the file exists — checked before the stage is invoked)")
                 if self._steps.quiet_gate(stage, story) is GateOutcome.PASSED:
                     self._lines.out(f"factory: {artefact} already holds — stage '{stage}' is not invoked again.")
                     ran.append(stage)
                     continue
+                resume.gate_first = False
                 if self._environment(story, stage):
                     return RunOutcome.FAILED
             resume.gate_first = False
@@ -158,6 +167,9 @@ class RunStoryUseCase(RunStoryInputPort):
             if dry:
                 self._steps.dry(story, stage)
             else:
+                # Every stage outside a shared window runs in a process of its own — the one the reviews ran before
+                # too, shared builder or not: it works from the story's change and the reviews, never from the
+                # builder's context (WP-243 #48).
                 ran_stage = self._steps.stage(story, stage)
                 if ran_stage is not RunOutcome.RAN_THROUGH:
                     return ran_stage
@@ -170,7 +182,7 @@ class RunStoryUseCase(RunStoryInputPort):
                 if gate is GateOutcome.WAITS_FOR_PERSON:
                     return self._accepting(story)
                 if gate is not GateOutcome.PASSED:
-                    return self._refused(story, kind, step.stage, f"gate '{stage}' refused")
+                    return self._refused(story, kind, step.stage, f"gate '{stage}' refused", resume)
             ran.append(stage)
             if step.stage == role_of(Role.PLANS) and not dry:
                 adopted = self._adopted(command, kind, resume)
@@ -202,10 +214,11 @@ class RunStoryUseCase(RunStoryInputPort):
 
     @decides("RUN-BACK-1")
     def _after_stage(self, story: str, kind: StoryKind, stage: StageName) -> typing.Optional[Ended]:
-        """After a stage's own process: the build stage found a defect in a test's own code — the round goes to the
-        test stage, no person is asked —, or the stage ends with a needs-human section and has stopped."""
-        if stage == role_of(Role.BUILDS) and self._journal.sent_back(story):
-            return self._sent_back(story, kind)
+        """After a stage's own process: the build stage named a refusal class — the round goes where the stage table
+        routes it, no person is asked —, or the stage's block asks a person (`needs_human:`) and it has stopped."""
+        named = self._journal.refusal(story, stage) if stage == role_of(Role.BUILDS) else None
+        if named is not None:
+            return self._sent_back(story, kind, named)
         if self._journal.asks_human(story, stage.value):
             return self._steps.stopped_for_human(story, stage.value)
         return None
@@ -215,11 +228,24 @@ class RunStoryUseCase(RunStoryInputPort):
                  resume: Resume) -> typing.Optional[Ended]:
         """Plan to tidy in one process, so each stage builds on what the one before read. The process runs each
         stage's gate itself; the run checks, not believes: the red proof must exist and the gates after it run again
-        here. None when it holds."""
+        here. Asked to gate first, the stages whose file is there and whose gate passes on today's files leave the
+        window. None when it holds."""
         story = command.story
         stages = [name.value for name in workflow().window(kind, Window.BUILDER, start)]
+        while resume.gate_first and stages and not command.dry and Trait.POST_GATED in self._traits(stages[0]) \
+                and self._journal.holds(story, stages[0]):
+            self._lines.out(f"── gate {stages[0]}  (the file exists — checked before the stage is invoked)")
+            if self._steps.quiet_gate(stages[0], story) is not GateOutcome.PASSED:
+                resume.gate_first = False
+                break
+            self._lines.out(f"factory: {self._journal.artefact(story, stages[0])} already holds — stage "
+                            f"'{stages[0]}' is not invoked again.")
+            stages.pop(0)
+        if stages:
+            resume.gate_first = False
         if not stages:
             return None
+        start = StageName(stages[0])
         built = self._steps.builder(story, stages, start.value, command.dry)
         if built is not RunOutcome.RAN_THROUGH:
             return built
@@ -229,20 +255,22 @@ class RunStoryUseCase(RunStoryInputPort):
             adopted = self._adopted(command, kind, resume)
             if adopted is not None:
                 return adopted
-        # A `back: test` the session already acted on is no round: tidy.md newer than build.md says it repaired the
-        # test, built again and tidied — the re-checked gates below decide.
-        repaired = role_of(Role.TIDIES).value in stages and self._journal.repaired(story)
-        sent_back = role_of(Role.BUILDS).value in stages and self._journal.sent_back(story)
-        if sent_back and repaired:
-            self._lines.out("factory: build.md names a defect in a test's own code that the shared session repaired "
-                            "before tidy — the gates re-check it.")
-        if sent_back and not repaired:
-            return self._sent_back(story, kind)
+        # A refusal the session already acted on is no round: the gate of the stage the table routes it to ran after
+        # the build stage's hand-over, so it repaired there and built again — the re-checked gates below decide.
+        builds = role_of(Role.BUILDS)
+        named = self._journal.refusal(story, builds) if builds.value in stages else None
+        if named is not None:
+            to = workflow().chosen(kind, builds, jump("RUN-BACK-1"), Target(named.value)).stage
+            if to is not None and to != builds and self._journal.repaired(story, builds, to):
+                self._lines.out(f"factory: {self._journal.artefact(story, builds.value)} names a {named.value} the "
+                                f"shared session repaired itself at the {to.value} stage — the gates re-check it.")
+            else:
+                return self._sent_back(story, kind, named)
         for stage in stages:
             if not self._journal.holds(story, stage):
-                self._lines.err(f"factory: the shared stages produced no {self._journal.artefact(story, stage)} — "
-                                f"stage '{stage}' is not finished.")
-                return RunOutcome.FAILED
+                unfinished = self._finish_alone(story, stage)
+                if unfinished is not None:
+                    return unfinished
             if self._journal.asks_human(story, stage):
                 return self._steps.stopped_for_human(story, stage)
         # Checked, not believed: a story's tests were seen red; a journey's and an adoption's are green at their
@@ -255,6 +283,7 @@ class RunStoryUseCase(RunStoryInputPort):
                 self._lines.out(f"── gate {stage}  (re-checked by the runner)")
                 if self._steps.gate(stage, story) is not GateOutcome.PASSED:
                     self._lines.err(f"factory: the runner's re-check of gate '{stage}' refused the shared stages' work.")
+                    self._name_refusal(story, StageName(stage))
                     return RunOutcome.FAILED
             elif not self._journal.red_proof(story):
                 self._lines.err(f"factory: the shared stages left no red proof ({self._journal.red_ledger(story)}) — "
@@ -266,20 +295,21 @@ class RunStoryUseCase(RunStoryInputPort):
                 continue
             self._lines.out(f"── gate {stage}  (re-checked by the runner)")
             if self._steps.gate(stage, story) is not GateOutcome.PASSED:
-                return self._refused(story, kind, StageName(stage), f"the runner's re-check of gate '{stage}' refused")
+                return self._refused(story, kind, StageName(stage), f"the runner's re-check of gate '{stage}' refused",
+                                     resume)
         return None
 
-    def _sent_back(self, story: str, kind: StoryKind) -> Ended:
-        """The build stage found a defect in a test's own code: a round, where RUN-BACK-1 sends it."""
+    def _sent_back(self, story: str, kind: StoryKind, named: RefusalClass) -> Ended:
+        """The build stage named a refusal class: a round, where RUN-BACK-1 and the stage table send it."""
         rounds = self._round(story, "the build stage sent the story back")
         if rounds is None:
             return RunOutcome.FAILED
-        went = workflow().jump(kind, role_of(Role.BUILDS), jump("RUN-BACK-1"))
-        return self._went(story, role_of(Role.BUILDS), went, f"factory: the build stage found a defect in a test's own code ({went.rule.value}) — "
-                                f"round {rounds.value} goes back to the {{stage}} stage.")
+        went = workflow().chosen(kind, role_of(Role.BUILDS), jump("RUN-BACK-1"), Target(named.value))
+        return self._went(story, role_of(Role.BUILDS), went, f"factory: the build stage named a {named.value} "
+                                f"({went.rule.value}) — round {rounds.value} goes back to the {{stage}} stage.")
 
     @decides("RUN-WINDOW-2")
-    def _verifier(self, command: RunStoryCommand, kind: StoryKind) -> Ended:
+    def _verifier(self, command: RunStoryCommand, kind: StoryKind, resume: Resume) -> Ended:
         """Judge and document in one process — never one process with the builder: the judge's independence from the
         builder is the point of the split."""
         story = command.story
@@ -299,9 +329,9 @@ class RunStoryUseCase(RunStoryInputPort):
         if self._runs(kind, role_of(Role.ADOPTS)):
             return self._adopt(command)
         if not self._journal.holds(story, role_of(Role.DELIVERS).value):
-            self._lines.err(f"factory: the shared stages produced no {self._journal.artefact(story, role_of(Role.DELIVERS).value)} — "
-                            "stage 'document' is not finished.")
-            return RunOutcome.FAILED
+            unfinished = self._finish_alone(story, role_of(Role.DELIVERS).value)
+            if unfinished is not None:
+                return unfinished
         if self._journal.asks_human(story, role_of(Role.DELIVERS).value):
             return self._steps.stopped_for_human(story, role_of(Role.DELIVERS).value)
         self._lines.out("── gate document  (re-checked by the runner)")
@@ -309,8 +339,23 @@ class RunStoryUseCase(RunStoryInputPort):
         if gate is GateOutcome.WAITS_FOR_PERSON:
             return self._accepting(story)
         if gate is not GateOutcome.PASSED:
-            return self._refused(story, kind, role_of(Role.DELIVERS), "gate 'document' refused")
+            return self._refused(story, kind, role_of(Role.DELIVERS), "gate 'document' refused", resume)
         return RunOutcome.RAN_THROUGH
+
+    @decides("RUN-WINDOW-3")
+    def _finish_alone(self, story: str, stage: str) -> typing.Optional[Ended]:
+        """A stage a shared session ended without: run once in a process of its own. None once its file is there —
+        the gates the run re-checks next decide —, else how the run ends."""
+        self._lines.out(f"factory: the shared session ended without {self._journal.artefact(story, stage)} — the "
+                        f"{stage} stage runs once on its own.")
+        ran = self._steps.stage(story, stage)
+        if ran is not RunOutcome.RAN_THROUGH:
+            return ran
+        if not self._journal.holds(story, stage):
+            self._lines.err(f"factory: the {stage} stage's own process produced no {self._journal.artefact(story, stage)} "
+                            f"either — stage '{stage}' is not finished.")
+            return RunOutcome.FAILED
+        return None
 
     @decides("RUN-VERDICT-1")
     def _judged(self, story: str, kind: StoryKind) -> typing.Optional[Ended]:
@@ -334,7 +379,7 @@ class RunStoryUseCase(RunStoryInputPort):
             rounds = self._round(story, "judge verdict 'changes-requested'")
             if rounds is None:
                 return RunOutcome.FAILED
-            named = Target((self._journal.back(story) or role_of(Role.BUILDS)).value)
+            named = Target((self._journal.refusal(story, role_of(Role.JUDGES)) or RefusalClass.CODE_DEFECT).value)
             back = workflow().chosen(kind, role_of(Role.JUDGES), jump("RUN-VERDICT-1"), named)
             return self._went(story, role_of(Role.JUDGES), back, f"factory: judge verdict 'changes-requested' ({back.rule.value}) — round "
                                     f"{rounds.value} goes back to the {{stage}} stage.")
@@ -343,7 +388,7 @@ class RunStoryUseCase(RunStoryInputPort):
                             f"back to the build stage. needs-human: read {judge}.")
             return RunOutcome.FAILED
         if judged is Judged.MISSING:
-            self._lines.err(f"factory: {judge} carries no 'verdict:' line — the judge stage is not finished.")
+            self._lines.err(f"factory: {judge} names no verdict in its block — the judge stage is not finished.")
             return RunOutcome.FAILED
         self._lines.err(f"factory: {judge} carries a verdict that is not one of pass|changes-requested|story-conflict.")
         return RunOutcome.FAILED
@@ -365,6 +410,7 @@ class RunStoryUseCase(RunStoryInputPort):
             return RunOutcome.FAILED
         rounds = self._round(story, "gate 'adopt' refused")
         if rounds is None:
+            self._name_refusal(story, role_of(Role.ADOPTS))
             return RunOutcome.FAILED
         went = workflow().jump(self._journal.kind(story), role_of(Role.ADOPTS), jump("RUN-ADOPT-1"))
         return self._went(story, role_of(Role.ADOPTS), went, f"factory: gate 'adopt' refused ({went.rule.value}) — round {rounds.value} runs the "
@@ -375,9 +421,9 @@ class RunStoryUseCase(RunStoryInputPort):
         integrated = self._steps.integrate(command.story, command.dry)
         if integrated is not None:
             return integrated
-        # a refusal on the main line, not a merge that moved: the way of RUN-INTEGRATE-1 that builds again
+        # a refusal on the main line, not a merge that moved: the way of RUN-INTEGRATE-1 a code defect takes
         went = workflow().chosen(self._journal.kind(command.story), role_of(Role.INTEGRATES), jump("RUN-INTEGRATE-1"),
-                                 Target(role_of(Role.BUILDS).value))
+                                 Target(RefusalClass.CODE_DEFECT.value))
         return self._went(command.story, role_of(Role.INTEGRATES), went, "")
 
     @decides(
@@ -386,12 +432,14 @@ class RunStoryUseCase(RunStoryInputPort):
         "RUN-ROUNDS-3",
         "RUN-ROUNDS-4",
     )
-    def _refused(self, story: str, kind: StoryKind, stage: StageName, what: str) -> Ended:
+    def _refused(self, story: str, kind: StoryKind, stage: StageName, what: str, resume: Resume) -> Ended:
         """A gate refused: no round where the machine is the cause; else the rules that failed say where the story
         goes (`workflow().after_refusal`) — a rule that stops ends the run, else a round from the stage they name, the
         refused one or the earlier one the story's state resumes at, while the rounds converge. A refusal that repeats
         the one before starts its round fresh (RUN-ROUNDS-3); repeated again after that, the run stops for a person
-        (RUN-ROUNDS-4)."""
+        (RUN-ROUNDS-4). A round that starts at the earlier stage the story's state resumes at — its file is there, but no
+        gate let it on as it stands — asks the gates first, stage by stage: a stage whose gate passes on today's files
+        is not invoked again."""
         if self._environment(story, stage.value):
             return RunOutcome.FAILED
         self._journal.record_round(story, stage)
@@ -400,16 +448,21 @@ class RunStoryUseCase(RunStoryInputPort):
                                         refusing(stage.value, [name.value for name in failed]), RuleId("RUN-ROUNDS-1"))
         if went.stage is None:
             self._lines.err(f"factory: {what} ({went.rule.value}) — the rule stops the run. needs-human.")
+            self._name_refusal(story, stage)
             return RunOutcome.FAILED
         repetition = self._journal.refusal_history(story).repetition()
         if repetition is Repetition.REPEATED_AFTER_FRESH:
             self._journal.stopped_by_repetition(story, stage)
             self._lines.err(f"factory: {what} (RUN-ROUNDS-4) — the fresh restart was refused as the attempt before it; "
                             f"the round record names each round. needs-human.")
+            self._name_refusal(story, stage)
             return RunOutcome.FAILED
         rounds = self._round(story, what)
         if rounds is None:
+            self._name_refusal(story, stage)
             return RunOutcome.FAILED
+        if went.stage != stage and went.stage == self._journal.resumes(story):
+            resume.gate_first = True
         if repetition is Repetition.REPEATED and went.stage is not None:
             self._journal.restart_fresh(story, went.stage)
             return self._went(story, stage, went, f"factory: {what} as the round before (RUN-ROUNDS-3) — round "
@@ -417,6 +470,39 @@ class RunStoryUseCase(RunStoryInputPort):
                                                   f"the gate's report and the round record, not the earlier attempt.")
         return self._went(story, stage, went, f"factory: {what} ({went.rule.value}) — round {rounds.value} runs stage '{{stage}}' "
                                 "again with the gate's report.")
+
+    @decides("RUN-REREAD-1")
+    def _reread(self, story: str, stage: StageName) -> typing.Optional[RunOutcome]:
+        """A released story refused before its stage for one reason alone — its review was made on an earlier text, of
+        the story or of a source it cites — is read again by the fresh readers, never mended by hand: a request the
+        factory works before the story runs again. Once per text: where the readers read this text already and the
+        review is still stale, the run stops for a person. None for any other refusal — it is the backlog's to fix."""
+        failed = self._journal.report(story, stage.value).refused_checks()
+        if set(failed) != {REVIEW}:
+            return None
+        digest = self._journal.stale_review(story)
+        if digest is None:
+            return None
+        asked = self._steps.reread(story, digest)
+        if asked.state is Reread.READ:
+            self._lines.err(f"factory: gate '{stage.value}' refused the story's review as stale again — the readers "
+                            f"read this text already (request {asked.request}) and their review still is not on it. "
+                            f"needs-human: `factory.sh requests` says how that request ended.")
+            self._name_refusal(story, stage)
+            return RunOutcome.FAILED
+        self._lines.out(f"factory: gate '{stage.value}' refused the story's review as stale — the fresh readers read "
+                        f"it again: request {asked.request} (`reread {story}`), "
+                        + ("queued now" if asked.state is Reread.ASKED else "queued already")
+                        + "; the factory works it before the story runs again. The story stays released unless they "
+                          "leave a question for a person.")
+        self._name_refusal(story, stage)
+        return RunOutcome.WAITS_FOR_READERS
+
+    def _name_refusal(self, story: str, stage: StageName) -> None:
+        """A run that stops on a gate's refusal names why where it stops: each line of the checks that failed, as the
+        gate's report has it — the report above may be long, and a parallel run's lines interleave."""
+        for line in self._journal.report(story, stage.value).refusals():
+            self._lines.err(f"factory:   {line.value}")
 
     def _round(self, story: str, what: str) -> typing.Optional[Rounds]:
         """One more round counted — None where the rounds did not converge (`Rounds.converged`): <what> said, the run
@@ -440,7 +526,13 @@ class RunStoryUseCase(RunStoryInputPort):
 
     def _environment(self, story: str, stage: str) -> bool:
         """A refusal whose cause is the machine: no stage can put a tool on the PATH, so no round is counted."""
-        reason = self._journal.report(story, stage).environment()
+        report = self._journal.report(story, stage)
+        broken = report.main_spec()
+        if broken is not None:
+            self._lines.err(f"factory: gate '{stage}' refused on the main line's spec, not on the story — {broken.value}")
+            self._lines.err(f"factory:   no round is counted. Then: factory.sh run --story {story} --from {stage}")
+            return True
+        reason = report.environment()
         if reason is None:
             return False
         self._lines.err(f"factory: gate '{stage}' refused on the environment, not on the story — {reason.value}")

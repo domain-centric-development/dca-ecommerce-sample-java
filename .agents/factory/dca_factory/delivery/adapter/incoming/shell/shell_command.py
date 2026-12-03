@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import subprocess
 import sys
 import typing
 
+from .....sharedkernel.adapter.outgoing.platform import processes
+from .....sharedkernel.adapter.outgoing.platform.files import read_utf8
 from ....application.setup.check_detected_profile import CheckDetectedProfile
 from ....application.setup.install_pipeline import AlreadyInstalled, OtherRelease, InstallPipeline
 from ....application.setup.refresh_pipeline import HandedOver, RefreshPipeline
@@ -26,6 +26,7 @@ from ....application.shared.pipeline_install import InstallStopped, ProfileOutco
 from .run_checks import (GATE, check_carriers, check_contract_first, check_local_context, check_tool, err,
                          refuse_nested)
 from .shell_root import ShellRoot
+from ....application.shared.verb_table import shell_verbs, verb_of
 
 #: the composition root, given by `wire` before the command line runs
 wiring: ShellRoot
@@ -38,6 +39,12 @@ def wire(root: ShellRoot) -> None:
     """The composition root this command line builds its use cases from."""
     global wiring
     wiring = root
+
+
+def table_flags(command: str) -> typing.FrozenSet[str]:
+    """The flags the verb table gives this verb — the parser takes no other."""
+    verb = verb_of([command])
+    return verb.flags if verb else frozenset()
 
 
 class Usage(Exception):
@@ -84,10 +91,12 @@ def command_line(argv: typing.List[str]) -> int:
     if not argv:
         raise Usage()
     command, args = argv[0], argv[1:]
+    if command not in shell_verbs():               # the one verb table: what the offers name is what is parsed
+        raise Usage()
     passed = PASSED_ON.get(command)
     if passed is not None:
         return passed(args)
-    if command in ("up", "down", "serve", "request", "requests"):
+    if command in ("up", "drain", "down", "serve", "request", "requests"):
         # the factory as a process of its own and what a person asks of it (WP-91): the cli's, like every view
         return read_command([f"--{command}", *args])
     if command not in ("setup", "update", "run"):
@@ -111,6 +120,8 @@ def status(args: typing.List[str]) -> int:
     usage = refusals = brief = session_start = live = False
     while args:
         word = args.pop(0)
+        if word.startswith("--") and word not in table_flags("status"):
+            raise Usage()
         if word == "--story":
             needs(args, 1)
             story = args.pop(0)
@@ -133,6 +144,8 @@ def status(args: typing.List[str]) -> int:
         elif word == "--live":
             live = True
             view.append("--live")
+        elif not word.startswith("-") and not story:
+            story = word                            # `status <story>`, as dcf takes it
         else:
             raise Usage()
     told = ["--story", story] if story else []
@@ -152,8 +165,17 @@ def status(args: typing.List[str]) -> int:
     return read_command(["--status", *told, *view])
 
 
+#: the backlog's verbs dcf shares (WP-237): each writes, commits alone and lands its event
+BACKLOG_VERBS = ("release", "supersede", "deliver-by-hand", "free-id", "prove")
+
+
 def backlog(args: typing.List[str]) -> int:
     # The person's view of the backlog; the runner reads the schedule's lines from the gate itself.
+    if args[:1] and args[0] in BACKLOG_VERBS:
+        return verb(args)
+    if args[:1] == ["backfill-created"]:
+        needs(args, 1, 1)
+        return read_command(["--backfill-created"])
     if args[:1] == ["--check"]:
         return gate_command(["--check-backlog"])
     return read_command(["--status", "--part", "backlog", *args])
@@ -171,10 +193,30 @@ def spec_delta(args: typing.List[str]) -> int:
     return read_command(["--spec-delta", *args])
 
 
-def release(args: typing.List[str]) -> int:
+def release_claim(args: typing.List[str]) -> int:
     # A claim on the remote given up by hand (WP-93): this factory's, or with --force another's.
     needs(args, 1)
     return read_command(["--release-claim", *args])
+
+
+def release(args: typing.List[str]) -> int:
+    """The claim verb's earlier name, kept for one version: `release` is dcf's word for releasing a draft
+    (`backlog release`)."""
+    err("factory: `release` gives up a claim under its new name `release-claim`; the old name goes in the next "
+        "version — `backlog release <story>` releases a draft")
+    return release_claim(args)
+
+
+def verb(args: typing.List[str]) -> int:
+    """A verb dcf shares (WP-237): the cli's, beside the gate the project installed."""
+    needs(args, 1)
+    return read_command(["--verb", *args])
+
+
+def gate(args: typing.List[str]) -> int:
+    """`gate <story> <stage>`, as dcf takes it: the project's gate over one stage of one story."""
+    needs(args, 2)
+    return gate_command(["--story", args[0], "--stage", args[1], *args[2:]])
 
 
 def integrate(args: typing.List[str]) -> int:
@@ -229,7 +271,7 @@ def started(argv: typing.Sequence[str]) -> int:
     """A program of its own — the observer, the fixture suite —, its exit."""
     sys.stdout.flush()
     sys.stderr.flush()
-    return subprocess.run(list(argv)).returncode
+    return processes.run(list(argv), stdout="inherit", stderr="inherit").code
 
 
 PASSED_ON: typing.Dict[str, typing.Callable[[typing.List[str]], int]] = {
@@ -245,7 +287,13 @@ PASSED_ON: typing.Dict[str, typing.Callable[[typing.List[str]], int]] = {
     "brief": brief,
     "spec-delta": spec_delta,
     "release": release,
+    "release-claim": release_claim,
+    "answer": lambda args: verb(["answer", *args]),
+    "accept": lambda args: verb(["accept", *args]),
+    "reopen": lambda args: verb(["reopen", *args]),
+    "confirm-owned": lambda args: verb(["confirm-owned", *args]),
     "integrate": integrate,
+    "gate": gate,
     "follow": lambda args: read_command(["--follow", *args]),
     "discover": discover,
     # The help works before the pipeline is installed too: then the plugin's cli explains it.
@@ -293,6 +341,8 @@ def flags(command: str, args: typing.List[str]) -> Options:
     args = list(args)
     while args:
         word = args.pop(0)
+        if word.startswith("--") and word not in table_flags(command):
+            raise Usage()
         if word == "--story":
             options.story = value(args, word)
         elif word == "--tool":
@@ -365,14 +415,21 @@ def setup(options: Options) -> int:
         print("factory: the pipeline is installed here — setup installs nothing ('factory.sh update' replaces its "
               "files)")
         wiring.check_detected().execute(CheckDetectedProfile(Proposal.FULL))
+        return 0
+    if not os.path.isfile("dca-factory.profile.yaml") or not any(
+            line.startswith("compile:") for line in read_utf8("dca-factory.profile.yaml").splitlines()):
+        print("factory: no build file found yet — start the stack first (`cargo init`, `gradle init`, `dotnet new …`),")
+        print("factory:   then `bash .agents/factory/factory.sh setup --write` takes its commands into the profile")
+    print("factory: next — `bash .agents/factory/factory.sh status` says what comes next;")
+    print("factory:   `bash .agents/factory/factory.sh up` keeps the factory working in the background (`down` ends it),")
+    print("factory:   `bash .agents/factory/factory.sh run` works what is ready, then ends.")
     return 0
 
 
 def in_repository() -> bool:
     """The commit hook and the worker lock live in .git, so the pipeline needs a repository — asked with `rev-parse`,
     not "has a commit": a repository without one is a fine place to start."""
-    inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL).returncode == 0
+    inside = processes.run(["git", "rev-parse", "--is-inside-work-tree"], stdout="null", stderr="null").code == 0
     if not inside:
         err("factory: not a git repository — 'git init' first; the commit hook and the worker lock live in .git.")
     return inside
@@ -401,7 +458,7 @@ def resolve_stages(options: Options) -> bool:
 
 
 def run(options: Options) -> int:
-    tool = options.tool or next((name for name in wiring.tool_names() if shutil.which(name)), "")
+    tool = options.tool or next((name for name in wiring.tool_names() if processes.which(name)), "")
     if not tool and not os.environ.get("FACTORY_TOOL_CMD"):
         err("factory: no agent tool found on PATH.")
         return 2

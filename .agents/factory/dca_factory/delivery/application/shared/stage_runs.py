@@ -8,10 +8,13 @@ from ...domain.model.story_state import Judged
 import typing
 
 from ....building_blocks import OutputPort
-from ...domain.model.suite_run import CommandRun, RedLedger, SuiteCommands, SuiteRun, TestRun
+from ...domain.model.suite_run import CommandRun, FormatFix, RedLedger, SuiteCommands, SuiteRun, TestRun
+from ...domain.model.test_identity import ProofKind
 
 Mapping = typing.Mapping[str, typing.Sequence[str]]
 Located = typing.Mapping[str, str]
+#: {scenario key: its title} — what a test that proves the scenario may be reported under
+Titles = typing.Mapping[str, str]
 #: {command: (key, code, output, ran)} of a command run whole
 WholeRuns = typing.Dict[str, typing.Tuple[str, int, str, typing.Dict[typing.Tuple[str, str], str]]]
 Rows = typing.List[typing.Tuple[str, typing.List[int], str]]
@@ -24,25 +27,28 @@ class StageRuns(OutputPort, typing.Protocol):
         """The same runs over another tree: a scratch copy."""
         ...
 
-    def tests(self, mapping: Mapping, located: Located, whole_for: typing.Iterable[str]
+    def tests(self, mapping: Mapping, located: Located, whole_for: typing.Iterable[str], titles: Titles
               ) -> typing.Tuple[TestRun, WholeRuns]:
+        """The mapped tests run, each identified in the run's reports by its name or its scenario's title."""
         ...
 
     def ledger(self, story: typing.Optional[str], red: bool, located: Located) -> RedLedger:
         ...
 
-    def digests(self, story: typing.Optional[str]) -> typing.Dict[str, typing.Optional[str]]:
-        """The red ledger's tests and the digest of the version each was seen red."""
-        ...
-
-    def write_ledger(self, story: typing.Optional[str], selectors: typing.Collection[str], located: Located,
-                     kept: typing.Mapping[str, typing.Optional[str]]) -> None:
+    def prove(self, story: typing.Optional[str], proofs: typing.Iterable[typing.Tuple[str, ProofKind]],
+              located: Located) -> None:
+        """The red ledger's one write: each test's proof, bound to its file as it is now, appended — an earlier proof
+        is never taken back."""
         ...
 
     def locate(self, mapping: Mapping) -> typing.Dict[str, str]:
         ...
 
     def command(self, command: str) -> CommandRun:
+        ...
+
+    def format_fix(self, command: str) -> FormatFix:
+        """The profile's formatter run over the tree, with the files it changed."""
         ...
 
     def suite(self, key: str, command: str, story: typing.Optional[str], mapping: Mapping,
@@ -71,6 +77,10 @@ class StageRuns(OutputPort, typing.Protocol):
         ...
 
     def apply(self, copy: str, scratch: str, patch: str, reverse: bool = False) -> typing.Tuple[int, str]:
+        ...
+
+    def stopped(self, copy: str) -> typing.Optional[int]:
+        """The limit in seconds a run on the scratch copy <copy> ran past since the last ask, else None."""
         ...
 
     def invariant_rows(self, story: str) -> typing.Optional[Rows]:

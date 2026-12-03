@@ -27,16 +27,16 @@ from ..adapter.outgoing.tools import tool_choice  # noqa: F401
 from ..application.backlog import run_backlog  # noqa: F401
 from ..application.delivery import (  # noqa: F401
     check_change, check_parity, claim_story, confirm_owned, integrate_story, pass_actions, process_checks, run_story,
-    stage_checks)
+    sift_reviews, stage_checks)
 from ..adapter.outgoing.workflow.rule_files import RuleFiles
 from ..adapter.outgoing.workflow.stage_files import StageFiles
 from ..application.delivery.check_stage import CHECKS, PASS_RULES
 from ..application.delivery.pipeline_rules import Bound, DECIDED, load, RULES
-from ..application.delivery.pipeline_workflow import load as load_stages, loaded, workflow
+from ..application.shared.pipeline_workflow import load as load_stages, loaded, workflow
 from ..application.profile import profile_rules  # noqa: F401
 from ..application.requests import request_queue, work_request  # noqa: F401
 from ..application.schedule import schedule_backlog, stand_story  # noqa: F401
-from ..domain.model.stage import StoryKind, Trait
+from ..domain.model.stage import Elsewhere, RefusalClass, StoryKind, Trait
 from ..domain.model.workflow_rule import RulePart, WorkflowRule
 from ...sharedkernel.adapter.outgoing.profile.profile_files import place, read_profile, resolve_profile, set_places
 
@@ -61,6 +61,10 @@ def published(bound: typing.Optional[Bound], found: WorkflowRule) -> Published:
                 disabled=found.disabled.value if found.disabled else "",
                 told=found.told.value if found.told else "", section=found.section.value if found.section else "",
                 placed=placed(found) if found.part is RulePart.TOLD else "",
+                origin=found.origin.value if found.origin else "",
+                finding=found.answers.finding.value if found.answers else "",
+                held_by=found.answers.held_by.value if found.answers else "",
+                since=found.answers.since.value if found.answers else "",
                 restart=dict(stage=found.restart.stage.value, when=found.restart.when.value) if found.restart else None)
 
 
@@ -118,6 +122,22 @@ def kind_orders() -> typing.Dict[str, typing.List[str]]:
     return {kind.value: [name.value for name in workflow().order(kind)] for kind in StoryKind}
 
 
+def refusal_routes() -> typing.Dict[str, typing.Dict[str, str]]:
+    """Where the stage table sends each refusal class, per kind a stage runs for: the stage that takes it, `stop` for a
+    person, `again` for a round."""
+    held()
+    found: typing.Dict[str, typing.Dict[str, str]] = {}
+    for kind in StoryKind:
+        if not workflow().route(kind):
+            continue
+        for refusal in RefusalClass:
+            taker = workflow().taker(kind, refusal)
+            elsewhere = workflow().elsewhere(refusal)
+            to = taker.value if taker else "again" if elsewhere is Elsewhere.ROUND else "stop"
+            found.setdefault(kind.value, {})[refusal.value] = to
+    return found
+
+
 def story_gate_findings(cwd: str, story_id: str) -> Published:
     """What the gate found over the story, read from the project <cwd>: the latest report per stage, the refusals per
     check."""
@@ -165,3 +185,12 @@ def project_runs(cwd: str) -> typing.List[Published]:
             kind = ""
         found.append(dict(story=story, kind=kind, events=events))
     return found
+
+
+def judged_classes(cwd: str) -> typing.List[Published]:
+    """Every finding the judge confirmed with a class in the project <cwd>: {story, finding: `<target>/<type>`, began
+    — when the story's latest run began its plan stage, "" where its journal does not say}."""
+    from .learning import stories
+    set_places(read_profile(resolve_profile(None, cwd)))
+    return [dict(story=story["id"], finding=f"{row['target']}/{row['type']}", began=story["began"])
+            for story in stories(cwd) for row in story["findings"] if row["target"] and row["type"]]

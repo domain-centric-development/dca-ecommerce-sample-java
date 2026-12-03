@@ -21,6 +21,7 @@ import dev.domaincentric.sample.ecommerce.checkout.application.shared.PaymentIni
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.PaymentProvider;
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.PaymentProviderRegistry;
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.PaymentProviderUnavailableException;
+import dev.domaincentric.sample.ecommerce.checkout.application.shared.StockReleaseFailedException;
 import dev.domaincentric.sample.ecommerce.checkout.application.shared.StockReservationPort;
 import dev.domaincentric.sample.ecommerce.checkout.domain.model.CheckoutArticlePriceResolver;
 import dev.domaincentric.sample.ecommerce.checkout.domain.model.CheckoutLineItem;
@@ -307,12 +308,12 @@ public class ConfirmCheckoutUseCase implements ConfirmCheckoutInputPort {
   /**
    * Gives back a reservation the confirmation could not use. A refused release is logged and
    * changes nothing else: the caller is told why their order was not placed, not that the clean-up
-   * failed as well.
+   * failed as well. Any other failure of the release is no refusal and travels on.
    */
   private void releaseQuietly(final List<StockReservationPort.Line> lines) {
     try {
       stockReservationPort.release(lines);
-    } catch (final RuntimeException e) {
+    } catch (final StockReleaseFailedException e) {
       LOG.warn("Stock reserved for {} line(s) could not be released", lines.size(), e);
     }
   }

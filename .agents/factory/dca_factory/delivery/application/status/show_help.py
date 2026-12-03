@@ -9,7 +9,8 @@ from ....building_blocks import UseCase
 from ..shared.project_facts import ProjectFacts
 from ..shared.status_facts import StatusFacts
 from ..shared.actions import make_action, RUNNER
-from .show_status import ShowStatusInputPort, ShowStatusQuery
+from ..shared.verb_table import forms
+from .show_status import StatusOverview
 from ...domain.model.story_state import ENDED_WORDS
 
 Model = typing.Dict[str, typing.Any]
@@ -38,7 +39,9 @@ HELP_COMMANDS = (
      "follow"),
     ("start the factory", "a process of its own in the background: your requests and the backlog, until it is "
                           "ended — --serve the page too", "", "up [--serve]"),
-    ("end the factory", "after its running stage; --now interrupts that stage too", "", "down"),
+    ("drain the factory", "no new story starts, the running ones finish, it stays up — --down: then it ends",
+     "", "drain [--down]"),
+    ("end the factory", "after its running stage, on every OS; --now interrupts that stage too", "", "down"),
     ("the page", "the factory in the browser, on this machine alone — every press a request", "", "serve"),
     ("ask the factory", "one request it works before its next story: a wish, a release, an answer, an acceptance, …",
      "", "request <kind> …"),
@@ -51,7 +54,14 @@ HELP_COMMANDS = (
      "/factory-backlog epic <id> --from <report>", ""),
     ("cut stories", "the next stories of an epic, each a draft", "/factory-backlog stories <epic>", ""),
     ("release stories", "drafts become approved after the question pass — open questions keep them drafts",
-     "/factory-backlog release <story> …", ""),
+     "/factory-backlog release <story> …", "backlog release <story> …"),
+    ("supersede a story", "a story that is not delivered taken out of the backlog (--for: the one that replaces it)",
+     "", "backlog supersede <story>"),
+    ("adopt a story", "the code has it already: the adopt path proves it and builds nothing", "",
+     "backlog prove <story>"),
+    ("deliver by hand", "a story a person built: delivered, claimed — `backlog prove` turns the claim into proof", "",
+     "backlog deliver-by-hand <story> --by <who>"),
+    ("a new story's id", "the next id of a prefix no factory uses", "", "backlog free-id <prefix>"),
     ("guard an epic", "a delivered, unguarded epic gets its journey — the timeline to its outcome event and its "
                       "journey item as a draft", "/factory-backlog journey <epic>", ""),
     ("change the description", "one statement of the product, the stack or the domain, in your words",
@@ -61,10 +71,18 @@ HELP_COMMANDS = (
      "backlog --check"),
     ("the inbox", "the open questions, acceptances and lessons, and how to answer them", "/factory-decisions",
      "decisions"),
+    ("answer a question", "one of the record's options, your words as why — written, committed, its event landed",
+     "/factory-decisions <record>", "answer <record> <option> --why \"<words>\""),
+    ("accept a story", "the delivery is what you wanted — or a correction sends it back to plan",
+     "/factory-decisions <story>", "accept <story> [--correct \"<code>: <words>\"]"),
+    ("reopen a story", "a delivered story taken back for its answered correction", "/factory-decisions <story>",
+     "reopen <story>"),
+    ("confirm a change", "the story or answer a stage changed is as you want it: the story runs on", "",
+     "confirm-owned <story>"),
     ("the lessons", "what repeats across the stories, counted — the candidates and their evidence", "/factory-decisions",
      "lessons"),
     ("give up a claim", "with `claim_remote:` — a story's claim on the remote taken back (another's with --force)", "",
-     "release <story>"),
+     "release-claim <story>"),
     ("deliver again", "with `claim_remote:` — a published story whose merge request lost the race, merged again",
      "", "integrate <story>"),
     ("the profile", "what detection finds against the stack profile", "/factory-setup", "setup --check"),
@@ -98,13 +116,13 @@ class ShowHelpUseCase(ShowHelpInputPort):
     """The factory explained in one fixed view: the text is the same everywhere; only the marks in the flow and the
     Next line come from the project."""
 
-    def __init__(self, status: ShowStatusInputPort, project: ProjectFacts, facts: StatusFacts) -> None:
-        self._status, self._project, self._facts = status, project, facts
+    def __init__(self, overview: StatusOverview, project: ProjectFacts, facts: StatusFacts) -> None:
+        self._overview, self._project, self._facts = overview, project, facts
 
     def execute(self, query: ShowHelpQuery) -> Model:
         project = self._project
         profile_file = project.profile_file()
-        status_view = self._status.execute(ShowStatusQuery())
+        status_view = self._overview.of()
         described = project.described()
         has_build = project.has_build()
         marks = {m["mark"] for m in status_view["waiting"]}
@@ -152,7 +170,10 @@ class ShowHelpUseCase(ShowHelpInputPort):
                                                       "epic without a journey test shows as unguarded",
                  skill="/factory-status", shell="status"),
         ]
+        for c in HELP_COMMANDS:
+            forms(c[2], c[3])                       # the help lists only what the verb table has (WP-243 #19)
         for f in flow:
+            forms(f["skill"], f["shell"])
             if f["step"] == here:
                 f["mark"] = waiting_mark if here == "decide" else \
                     "running" if here == "run" and status_view["running"] else "next"

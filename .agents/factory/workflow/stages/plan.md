@@ -11,7 +11,13 @@ kinds:
 - task
 traits:
 - gated
+- writes
 - in_order
+carries:
+- brief
+- needs_human
+- contradiction
+- applied
 ---
 
 # plan
@@ -24,8 +30,9 @@ Read what every stage is told first (its file: in the prompt).
 
 Input, nothing else (no chat history, no earlier run): the story; `product/overview.md`, `product/tech.md`,
 `product/domain.md` (or the profile's `product:`, `tech:`, `domain:`); `dca.profile.yaml` at the root — layout,
-naming suffixes, the configuration the architecture suite holds code to (missing key → default); the glossary and the
-generated context map (`contextMap:`) where present.
+naming suffixes, the configuration the architecture suite holds code to (missing key → default); the story's context's
+glossary (`<spec>/<context>/glossary.md`, the one place its terms, operations and events are — `domain.md` holds the
+contexts and their relationships, no words) and the generated context map (`contextMap:`) where present.
 Output: `.dca-factory/runs/<story>/plan.md` only. No test, no production code, no build run.
 
 ## Do
@@ -35,7 +42,6 @@ Output: `.dca-factory/runs/<story>/plan.md` only. No test, no production code, n
 <!-- rule: STAGE-PLAN-3 -->
 <!-- rule: STAGE-PLAN-4 -->
 <!-- rule: STAGE-PLAN-5 -->
-<!-- rule: STAGE-PLAN-6 -->
 <!-- rule: STAGE-PLAN-6A -->
 <!-- rule: STAGE-PLAN-7 -->
 <!-- rule: STAGE-PLAN-8 -->
@@ -45,6 +51,9 @@ Output: `.dca-factory/runs/<story>/plan.md` only. No test, no production code, n
 <!-- rule: STAGE-PLAN-9A -->
 <!-- rule: STAGE-PLAN-9B -->
 <!-- rule: STAGE-PLAN-9C -->
+<!-- rule: STAGE-PLAN-9D -->
+<!-- rule: STAGE-PLAN-9E -->
+<!-- rule: STAGE-PLAN-9F -->
 <!-- rule: STAGE-PLAN-10 -->
 <!-- rule: STAGE-PLAN-11 -->
 <!-- rule: STAGE-PLAN-12 -->
@@ -65,10 +74,18 @@ Output: `.dca-factory/runs/<story>/plan.md` only. No test, no production code, n
 ## Who carries this stage
 
 `carrier.plan: <name>`: use that skill or agent; none in this tool → do the stage as written here and say so in your file.
+A skill under *The skills you load* whose rules carry ids (`{#<skill>/<slug>}`) is a rule set: the review checks
+the change against the rule sets of the stages that write it — write by yours.
 
 ## The plan file
 
 ```markdown
+---
+brief: <digest>                   (the runner writes it; keep it)
+needs_human:                      (a `- <story>-<nn>` line per decision record — only when the run must stop)
+contradiction:                    (only when the specification contradicting itself is why you ask)
+applied:                          (a `- <story>-<nn>` line per answered record you applied)
+---
 # Plan — <story id>: <title> · source: <the story's `source:` — person where it names none>
 
 ## Context
@@ -104,22 +121,19 @@ refusals: thrown | returned — <where it was read>   (only where a criterion re
 - `<path>` — <why the story changes what judges it>   (a path of the guarded set: the stack profile or a
                                        glob of its `guarded:`; the gate checks both, `guarded`)
 
-## Glossary proposals
-- <term>: <definition>            (omit the section when there are none)
+## Glossary proposals              (omit the section when there are none)
+| Term | Context | Definition |
+|---|---|---|
+| <term> | <context whose glossary takes it; empty for the story's own> | <definition> |
 
 ## Open assumptions
 - <assumption from the story that the plan rests on>   (a known gap it defers stays a gap: the judge keeps it as a finding)
-
-## needs-human                    (only when the run must stop — otherwise leave the heading out)
-decision: <story>-<nn>
-<one line saying what is asked>
 ```
 
-`## needs-human` names a decision record with `stage: plan` (shape: what every stage is told).
+`needs_human:` names a decision record with `stage: plan` (shape: what every stage is told). The block is the
+skeleton's; the factory reads it and nothing of the prose.
 
 ## Do not
 
 <!-- rule: STAGE-PLAN-NOT1 -->
 <!-- rule: STAGE-PLAN-NOT2 -->
-<!-- rule: STAGE-PLAN-NOT3 -->
-<!-- rule: STAGE-PLAN-NOT4 -->

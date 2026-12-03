@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import typing
 
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import (
     MarkdownError as GateError, read_front_matter, read_text, split_front)
 from .....sharedkernel.adapter.outgoing.profile.profile_files import shown
+from .....sharedkernel.adapter.outgoing.platform.files import read_raw
 from ....application.shared.front import CREATED_KEY
 from ....domain.model.story import BY_GATE, BY_NOBODY_KNOWN, DeliveredBy, NamedKind, StoryStatus
 from ....domain.model.person import Person
@@ -84,27 +86,59 @@ def story_id_of(path: str, front: typing.Optional[typing.Mapping[str, typing.Any
     return str(front.get("id", "")).strip() or os.path.basename(story_folder(path))
 
 
-def find_story(epics: str, story_id: str) -> str:
-    """The one story file with this id. Two files with one id are refused, naming both: the schedule keys
-    stories by id, the run folder and the decisions are named after it, so a second one would silently
-    replace the first."""
-    wanted, matches = story_id.lower(), typing.cast(typing.List[str], [])
-    for path in story_files(epics):
-        if os.path.basename(story_folder(path)).lower() == wanted or story_id_of(path).lower() == wanted:
-            matches.append(path)
-    if len(matches) > 1:
-        raise GateError(f"story id {story_id!r} is not unique — {' and '.join(shown(m) for m in matches)}; "
-                        f"an id names one story in the whole project, give one of them another")
-    if matches:
-        return matches[0]
-    flat = [p for p in flat_stories(epics) if os.path.splitext(os.path.basename(p))[0].lower() == wanted]
-    if flat:
-        raise GateError(f"{shown(flat[0])} is in the older flat layout — a story is a folder now, "
-                        f"{epics}/<epic>/<story>/{STORY_FILE}; `factory.sh update` moves it")
-    raise GateError(
-        f"no story {story_id!r} under {epics}/ — a story is a folder {epics}/<epic>/<story>/ with its "
-        f"{STORY_FILE} (front matter, see the backlog contract)"
-    )
+class StoryIndex:
+    """The stories under the epics, listed once, for a command that looks up many: a story's folder is its id
+    (`<epics>/<epic>/<id>/story.md`), so a lookup is a name among the listed folders and reads no file. Only an id no
+    folder carries is looked for among the front matters' `id:` — read once, for every story, on the first such
+    lookup. Built once per command and handed to every lookup it makes; a lookup never lists the backlog again."""
+
+    def __init__(self, epics: str) -> None:
+        self.epics = epics
+        self._by_folder: typing.Dict[str, typing.List[str]] = {}
+        for path in story_files(epics):
+            self._by_folder.setdefault(os.path.basename(story_folder(path)).lower(), []).append(path)
+        self._by_front: typing.Optional[typing.Dict[str, typing.List[str]]] = None
+
+    def _front_ids(self) -> typing.Dict[str, typing.List[str]]:
+        """{id: [paths]} of the stories whose front matter names an id other than their folder's."""
+        if self._by_front is None:
+            self._by_front = {}
+            for paths in self._by_folder.values():
+                for path in paths:
+                    named = story_id_of(path).lower()
+                    if named != os.path.basename(story_folder(path)).lower():
+                        self._by_front.setdefault(named, []).append(path)
+        return self._by_front
+
+    def matches(self, story_id: str) -> typing.List[str]:
+        """The story files with this id: the folders named so, else the stories whose `id:` names it."""
+        wanted = story_id.lower()
+        return list(self._by_folder.get(wanted) or self._front_ids().get(wanted, []))
+
+    def find(self, story_id: str) -> str:
+        """The one story file with this id — `find_story`."""
+        matches = self.matches(story_id)
+        if len(matches) > 1:
+            raise GateError(f"story id {story_id!r} is not unique — {' and '.join(shown(m) for m in matches)}; "
+                            f"an id names one story in the whole project, give one of them another")
+        if matches:
+            return matches[0]
+        wanted, epics = story_id.lower(), self.epics
+        flat = [p for p in flat_stories(epics) if os.path.splitext(os.path.basename(p))[0].lower() == wanted]
+        if flat:
+            raise GateError(f"{shown(flat[0])} is in the older flat layout — a story is a folder now, "
+                            f"{epics}/<epic>/<story>/{STORY_FILE}; `factory.sh update` moves it")
+        raise GateError(
+            f"no story {story_id!r} under {epics}/ — a story is a folder {epics}/<epic>/<story>/ with its "
+            f"{STORY_FILE} (front matter, see the backlog contract)"
+        )
+
+
+def find_story(epics: str, story_id: str, index: typing.Optional[StoryIndex] = None) -> str:
+    """The one story file with this id — found by its folder, through <index> where the caller looks up many. Two
+    files with one id are refused, naming both: the schedule keys stories by id, the run folder and the decisions are
+    named after it, so a second one would silently replace the first."""
+    return (index or StoryIndex(epics)).find(story_id)
 
 
 def duplicate_ids(epics: str) -> typing.Dict[str, typing.List[str]]:
@@ -161,13 +195,30 @@ STATE_KEYS = ("status", "delivered", "delivered_by")
 
 
 #: The front-matter lines a story's digest leaves out: its state and when it was written.
-DIGEST_LEFT_OUT = STATE_KEYS + (CREATED_KEY,)
+#: `approved_contract:` is written when the story is released, after its review was made on its digest.
+APPROVED_CONTRACT_KEY = "approved_contract"
+DIGEST_LEFT_OUT = STATE_KEYS + (CREATED_KEY, APPROVED_CONTRACT_KEY)
 
 
 def story_digest(path: str) -> str:
     """The story as planned: SHA-256 over the file with LF line endings and the state lines (`STATE_KEYS`) and its
     `created:` line left out — the front matter read by lines (`split_front`), an indented line never a key."""
-    text = read_text(path).replace("\r\n", "\n")
+    return _digest_of_text(read_text(path))
+
+
+#: An applied answer as the story keeps it — `- answered: …` under `## Assumptions`. A review's digest leaves these
+#: lines out: an answer a person gave after the review settles a question, it does not make the review stale.
+ANSWERED_LINE = re.compile(r"^\s*[-*]\s*answered:", re.IGNORECASE)
+
+
+def review_digest(path: str) -> str:
+    """The story as its review reads it: `story_digest` over the file with every applied answer line left out."""
+    text = read_text(path)
+    return _digest_of_text("".join(line for line in text.splitlines(keepends=True) if not ANSWERED_LINE.match(line)))
+
+
+def _digest_of_text(text: str) -> str:
+    """`story_digest` over <text>, the file's text with LF line endings."""
     split = split_front(text)
     if split is not None:
         front_lines, body = split
@@ -213,8 +264,7 @@ def depends_on(front: typing.Mapping[str, typing.Any]) -> typing.List[str]:
 
 
 def file_digest(path: str) -> str:
-    with open(path, "rb") as handle:
-        return hashlib.sha256(handle.read()).hexdigest()
+    return hashlib.sha256(read_raw(path)).hexdigest()
 
 
 def story_ids(epics: str) -> typing.List[str]:

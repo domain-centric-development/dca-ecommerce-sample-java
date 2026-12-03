@@ -18,6 +18,10 @@ file; a flag that moved there is handed over, so an older caller still gets its 
     story-gate.py --check-contract                     the profile's contract and model keys alone
     story-gate.py --record-base | --record-changes <stage>   the tree a story's diff is taken against,
                                                        and what a stage changed (with --story)
+    story-gate.py --reviews --story <id>               the review's report: the findings that
+                                                       cite an anchor the project holds on a line the story
+                                                       wrote, kept in <runs>/<story>/reviews.md; exit 1 when a
+                                                       report is not in the review skill's format
 
 Options:
     --epics <dir>       where the epics and stories are (default: the profile's `epics:`, else product/epics)
@@ -49,8 +53,8 @@ Checks by stage:
            makes checks mandatory: a required check that is not declared, not run or ran nothing fails
     test, build, tidy  a test file that existed before the story (recorded by the plan gate) still
            holds every line it had; a changed or removed one needs an answered decision of stage test
-    every stage  the story's decision records in its folder (`<story>/decisions/`): a `## needs-human`
-           section names one, an open one stops the story, an answered one is applied by the
+    every stage  the story's decision records in its folder (`<story>/decisions/`): a hand-over's
+           `needs_human:` names one, an open one stops the story, an answered one is applied by the
            stage that asked and then stamped `## Applied` here
 
 Where things are — one owner per place: `product/` is the people's (the description, the epics with
@@ -67,18 +71,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import typing
 
 from .....contract import CONTRACT, VERSION
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
+from .....sharedkernel.adapter.outgoing.platform.processes import child_environment, inherited, run
 from .....sharedkernel.adapter.outgoing.profile.profile_files import (
     location, place, PROFILE_FILE, read_profile, resolve_profile, set_places)
 from ....application.delivery.check_stage import Verdict
+from ....application.description.check_description import ADVICE
 from ....application.delivery.pipeline_rules import decides
 from ....domain.model.stage import Trait
-from ....application.delivery.pipeline_workflow import workflow
+from ....application.shared.pipeline_workflow import workflow
 
 # What checks something is imported where it is used: the runner keeps its records through this command line many
 # times per story (`--owned`, `--record-base`, `--record-changes`), and such a call loads none of the checks.
@@ -86,8 +91,10 @@ if typing.TYPE_CHECKING:
     from ....application.backlog.check_backlog import CheckBacklogInputPort
     from ....application.delivery.check_change import CheckChangeInputPort
     from ....application.delivery.check_parity import CheckParityInputPort
+    from ....application.delivery.end_commit import EndCommitInputPort
     from ....application.description.check_description import CheckDescriptionInputPort
     from ....application.profile.check_profile import CheckProfileInputPort
+    from ....application.delivery.sift_reviews import SiftReviewsInputPort
 
 Profile = typing.Mapping[str, typing.Any]
 Report = typing.Callable[[typing.Optional[str]], int]
@@ -100,6 +107,8 @@ class GateRoot(typing.Protocol):
     def check_backlog(self, cwd: str, epics: str, profile: Profile) -> CheckBacklogInputPort: ...
     def check_change(self, cwd: str, profile: Profile) -> CheckChangeInputPort: ...
     def check_parity(self) -> CheckParityInputPort: ...
+    def sift_reviews(self, cwd: str, runs: str, profile: Profile) -> SiftReviewsInputPort: ...
+    def end_commit(self, cwd: str) -> EndCommitInputPort: ...
     def check_profile(self, profile: Profile) -> CheckProfileInputPort: ...
     def check_description(self, cwd: str, profile: typing.Mapping[str, str]) -> CheckDescriptionInputPort: ...
     def check_discovery(self, cwd: str, folder: str, topic: str) -> typing.Tuple[bool, str]: ...
@@ -107,6 +116,7 @@ class GateRoot(typing.Protocol):
     def layout_note(self, cwd: str, profile: Profile) -> typing.Optional[str]: ...
     def missing_tools(self) -> typing.List[typing.Tuple[str, str]]: ...
     def stage_changes(self, cwd: str, runs: str, story_id: str, stage: str) -> None: ...
+    def list_changed_files(self, cwd: str, runs: str, story_id: str, stage: str) -> None: ...
     def story_base(self, cwd: str, runs: str, story_id: str) -> None: ...
     def window_end(self, runs: str, story_id: str, window: str, ran: str) -> int: ...
     def window_start(self, runs: str, story_id: str) -> None: ...
@@ -222,8 +232,9 @@ def hand_over_to_cli(argv: typing.Sequence[str]) -> int:
         print(f"gate:fail cli — {' '.join(a for a in argv if a in MOVED_TO_CLI)} moved to factory-cli.py, "
               f"which is not beside this gate; 'factory.sh update' puts it there", file=sys.stderr)
         return 2
-    completed = subprocess.run([sys.executable, cli, *argv])
-    return completed.returncode
+    # the same call in another process: inside a commit hook it reads the commit's index as this one does
+    return run([sys.executable, cli, *argv], env=child_environment(inherited("GIT_INDEX_FILE")), stdout="inherit",
+               stderr="inherit").code
 
 
 @decides(
@@ -247,10 +258,16 @@ def main(argv: typing.Sequence[str]) -> int:
         "--stage",
         choices=tuple(s.name.value for s in workflow().having(Trait.GATED)),
     )
+    parser.add_argument("--before", action="store_true",
+                        help="with --story --stage: the gate before the stage — over the stage's inputs alone, never "
+                             "its own hand-over (the runner, before a stage gated before it)")
     parser.add_argument("--change", action="store_true",
                         help="run the profile's checks outside a story and exit")
     parser.add_argument("--staged", action="store_true",
                         help="with --change: check the Git index, refuse when the working tree differs")
+    parser.add_argument("--commit-ended", action="store_true",
+                        help="with --change: the commit's ref update ended (its reference-transaction hook) — the main "
+                             "line's lock its pre-commit hook took is given back")
     parser.add_argument("--checks", help="with --change: only these checks (compile test architecture format)")
     parser.add_argument("--record-suites", action="store_true",
                         help="the runner's gates: record every passing suite run in the evidence folder's suites.tsv, signed "
@@ -278,6 +295,8 @@ def main(argv: typing.Sequence[str]) -> int:
     parser.add_argument("--profile", help=f"the stack profile (default: {PROFILE_FILE} at the project root)")
     parser.add_argument("--root", default=".", help="the project's root directory")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--reviews", action="store_true",
+                        help="with --story: keep the review findings that hold in <runs>/<story>/reviews.md")
     parser.add_argument("--brief", action="store_true",
                         help="with --story --stage: the checks that passed as one line, the rest verbatim "
                              "(for a stage that runs its own gate and reads the report)")
@@ -317,6 +336,19 @@ def main(argv: typing.Sequence[str]) -> int:
         if args.record_changes:
             wiring.stage_changes(cwd, args.runs, args.story, args.record_changes)
         return 0
+    if args.reviews:
+        if not args.story:
+            parser.error("--reviews needs --story")
+        result = ReportedVerdict()
+        try:
+            from ....application.delivery.sift_reviews import SiftReviewsCommand
+            sift = wiring.sift_reviews(cwd, args.runs, read_profile(resolve_profile(args.profile, cwd)))
+            result.take(sift.execute(SiftReviewsCommand(args.story)))
+        except GateError as error:
+            result.fail("review-anchors", str(error))
+        for state, check, message in result.entries:
+            print(f"gate:{state} {check} — {message}")
+        return 1 if result.failed else 0
     if args.check_discovery:
         result = ReportedVerdict()
         try:
@@ -340,7 +372,15 @@ def main(argv: typing.Sequence[str]) -> int:
             result.fail("project", str(error))
         for state, check, message in result.entries:
             print(f"gate:{state} {check} — {message}")
-        return 1 if result.failed else (3 if any(e[0] == "note" for e in result.entries) else 0)
+        return 1 if result.failed else (3 if any(e[0] == "note" and e[1] not in ADVICE for e in result.entries) else 0)
+    if args.change and args.commit_ended:
+        from ....application.delivery.end_commit import EndCommitCommand
+        try:
+            read_profile(resolve_profile(args.profile, cwd))
+        except GateError:
+            pass   # no profile: the places stand as their defaults
+        wiring.end_commit(cwd).execute(EndCommitCommand())
+        return 0
     if args.change or args.parity:
         result, label = ReportedVerdict(), "change" if args.change else "parity"
         try:
@@ -370,5 +410,8 @@ def main(argv: typing.Sequence[str]) -> int:
         # Not a note: a profile or a story the gate does not read would leave every check skipped and named,
         # and a green run that covers nothing.
         result.fail("layout", hint)
+    # what a listing stage changed is the factory's to know: every changed file its hand-over does not name is added
+    # to the hand-over's list here, before `files-listed` reads it
+    wiring.list_changed_files(cwd, args.runs, args.story, args.stage)
     return wiring.gate_story(result, args, cwd, profile,
                              lambda said: result.report(said, args.stage, args.json, args.brief))

@@ -8,7 +8,7 @@ import typing
 
 from ....building_blocks import Value
 from .story_words import ScenarioKey, Selector
-from .suite_run import Evidence, Expectation, RedLedger, RunEnd, RunState, TestOutcome, TestRun
+from .suite_run import Expectation, RedLedger, RunEnd, RunState, TestOutcome, TestRun
 from .verdict import CheckName, Finding, GREEN_NOW, RED_CHECK, Said
 
 
@@ -57,15 +57,15 @@ class TestsJudged(Value):
         timed_out: typing.List[Selector] = []
         for item in run.items:
             if isinstance(item, RunEnd):
-                if timed_out and item.shared:
-                    # One output for the run: which of its red tests hit the timeout is not readable from it.
+                if item.unnarrowed:
                     items.append(name.note(Said(
-                        f"`{item.invocation.value}`: red on a timeout, not on an assertion, somewhere among "
-                        f"{', '.join(s.value for s in timed_out)} — an action waited for something that is not "
-                        f"there; the first step that can be missing should be an expectation "
-                        f"(`expect(locator).toBeVisible()` before the click or fill), so the failure names it.")))
-                else:
-                    items += [name.note(timeout_said(s)) for s in timed_out]
+                        f"`{item.invocation.value}` ran {item.unnamed.value} case(s) its selection of "
+                        f"{item.selected.value} test(s) did not name — the filter does not narrow the command, and "
+                        f"every selected run (a break's included) runs the whole suite. A command that carries "
+                        f"`filterFlag` itself may join the selector with OR (nextest's `-E`): select by target "
+                        f"instead, or check `filterFormat`.")))
+                # each test's own failure in the report says whether it was a timeout: named per test
+                items += [name.note(timeout_said(s)) for s in timed_out]
                 timed_out = []
                 continue
             test = item
@@ -86,12 +86,6 @@ class TestsJudged(Value):
                     f"test, and that exits 0 on one runner and non-zero on another — neither is evidence about "
                     f"{key!r}.")))
                 continue
-            if test.state is RunState.NOT_DISCRIMINATED:
-                items.append(name.fail(Said(
-                    f"{selector}: `{test.invocation.value}` answers a selector that cannot exist the same way (exit "
-                    f"{test.code.value}), so it never ran this test — no evidence about {key!r}:\n"
-                    f"{test.output.value}")))
-                continue
             if test.alone is not None:
                 items.append(name.note(Said(
                     f"{selector}: absent from the report of `{test.invocation.value}`, run alone "
@@ -102,26 +96,20 @@ class TestsJudged(Value):
                     f" ({test.cases.value} case(s) in the report(s) written by this run)"
                 items.append(name.fail(Said(
                     f"{selector}: no test report from this run shows it ran{detail}. Let the runner write one (JUnit "
-                    f"XML is the default on the JVM; .NET needs `--logger trx`), point `testReport:` at it, give the "
-                    f"test a name the report carries, or accept the weaker check with `testEvidence: exit-code`:\n"
+                    f"XML is the default on the JVM; .NET needs `--logger trx`), point `testReport:` at it, or give "
+                    f"the test a name the report carries — its own, or its scenario's title where the runner reports "
+                    f"a display name; a test is identified in a report, never by an exit code, the run's output or "
+                    f"its source:\n"
                     f"{test.output.value}")))
                 continue
             if test.state is RunState.SKIPPED:
                 items.append(name.fail(Said(f"{selector} was skipped rather than run, so it says nothing about "
                                             f"{key!r}.")))
                 continue
-            if test.evidence is Evidence.EXIT_CODE:
-                items.append(name.skip(Said(
-                    f"{selector}: `testEvidence: exit-code` — the verdict rests on the exit code, not on a report of "
-                    f"what ran. A runner that exits like a failing test without running one is indistinguishable "
-                    f"here.")))
             passed = test.state is RunState.PASSED
             items += cls._verdict(expected, proof, test, ledger, now_red)
             if red and not passed and test.timed_out:
-                if test.evidence is Evidence.EXIT_CODE:
-                    items.append(name.note(timeout_said(test.selector)))
-                else:
-                    timed_out.append(test.selector)
+                timed_out.append(test.selector)
         return cls(tuple(items), frozenset(now_red))
 
     @staticmethod

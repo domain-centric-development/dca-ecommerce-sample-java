@@ -2,9 +2,28 @@
 
 from __future__ import annotations
 
+import typing
+
+from ..delivery.adapter.outgoing.git.backlog_changes import BacklogChangeFiles
+from ..delivery.adapter.outgoing.git.main_line_lock import MainLineLockFolder, bounded_wait, lock_path
+from ..delivery.application.backlog.check_backlog import CheckBacklogCommand
+from ..delivery.application.backlog.release_checked import ReleaseCheckedUseCase
+from ..delivery.application.backlog.supersede_story import SupersedeStoryUseCase
+from ..delivery.application.decisions.accept_or_correct import AcceptOrCorrectUseCase
+from ..delivery.application.decisions.answer_record import AnswerRecordUseCase
+from ..delivery.adapter.outgoing.files.owned_files import write_story_fields
+from ..delivery.adapter.outgoing.files.review_files import review_facts
+from ..delivery.adapter.outgoing.files.story_layout import APPROVED_CONTRACT_KEY
+from ..delivery.domain.model.story import StoryId
+from ..delivery.domain.model.story_review import REVIEW_CONTRACT, ReviewStanding
+from ..delivery.domain.model.verdict import FindingState
+
 from ..delivery.adapter.incoming.requests.settle import Settlement
 from ..delivery.adapter.outgoing.files.shown_files import ShownProjectFiles
 from ..delivery.application.status.show_project_file import ShowProjectFileUseCase
+from ..delivery.application.requests.show_wish import ShowWishUseCase
+from ..delivery.application.requests.show_wish_file import ShowWishFileUseCase
+from ..delivery.adapter.outgoing.files.wish_files import WishFiles
 from ..delivery.adapter.outgoing.files.handed_files import HandedFileFolder
 from ..delivery.adapter.outgoing.discovery.discovery_list_files import DiscoveryListFiles
 from ..delivery.adapter.outgoing.process.factory_process_files import FactoryProcessFiles
@@ -56,6 +75,7 @@ from ..delivery.application.lifecycle.start_factory import StartFactoryUseCase
 from ..delivery.application.lifecycle.end_page import EndPageUseCase
 from ..delivery.application.lifecycle.start_page import StartPageUseCase
 from ..delivery.application.lifecycle.stop_factory import StopFactoryUseCase
+from ..delivery.application.lifecycle.drain_factory import DrainFactoryUseCase
 from ..delivery.application.upkeep.let_journals_into_git import LetJournalsIntoGitUseCase
 from ..delivery.application.upkeep.migrate_layout import MigrateLayoutUseCase
 from ..delivery.application.delivery.next_free_story_id import NextFreeStoryIdUseCase
@@ -110,7 +130,7 @@ from ..delivery.application.delivery.prove_delivery import ProveDeliveryUseCase
 from ..delivery.application.delivery.reopen_story import ReopenStoryUseCase
 from ..delivery.application.status.show_help import ShowHelpUseCase
 from ..delivery.adapter.outgoing.files.finding_class_files import FindingClassFiles
-from ..delivery.application.status.show_status import ShowStatusUseCase
+from ..delivery.application.status.show_status import ShowStatusUseCase, StatusOverview
 from ..delivery.application.status.show_story import ShowStoryUseCase
 
 
@@ -151,6 +171,18 @@ def retry_request(cwd: str) -> RetryRequestUseCase:
     return RetryRequestUseCase(requests, requests, request_events(), FileTransactions(), stamp_utc)
 
 
+def show_wish(cwd: str) -> ShowWishUseCase:
+    import datetime
+    return ShowWishUseCase(RequestFiles(cwd), MadeItemFiles(cwd), WishFiles(cwd), DecisionInboxFiles(cwd),
+                           StoryFiles(cwd), HandedFileFolder(),
+                           lambda: datetime.datetime.now(datetime.timezone.utc))
+
+
+def show_wish_file(cwd: str) -> ShowWishFileUseCase:
+    return ShowWishFileUseCase(RequestFiles(cwd), WishFiles(cwd), DecisionInboxFiles(cwd), HandedFileFolder(),
+                               ShownProjectFiles(cwd))
+
+
 def list_requests(cwd: str) -> ListRequestsUseCase:
     return ListRequestsUseCase(RequestFiles(cwd), MadeItemFiles(cwd))
 
@@ -183,17 +215,22 @@ def list_decisions(cwd: str) -> ListDecisionsUseCase:
     return ListDecisionsUseCase(DecisionInboxFiles(cwd), RequestFiles(cwd), StoryFiles(cwd))
 
 
+def status_overview(cwd: str, epics: str, runs: str) -> StatusOverview:
+    return StatusOverview(status_facts(cwd, epics, runs), RequestFiles(cwd), DescriptionFiles.of_project(cwd))
+
+
 def show_story(cwd: str, epics: str, runs: str) -> ShowStoryUseCase:
-    return ShowStoryUseCase(show_status(cwd, epics, runs), status_facts(cwd, epics, runs), DetailFactFiles(epics, runs),
-                            pending_requests(cwd))
+    return ShowStoryUseCase(status_overview(cwd, epics, runs), status_facts(cwd, epics, runs),
+                            DetailFactFiles(epics, runs), RequestFiles(cwd))
 
 
 def show_epic(cwd: str, epics: str, runs: str) -> ShowEpicUseCase:
-    return ShowEpicUseCase(show_status(cwd, epics, runs), DetailFactFiles(epics, runs))
+    return ShowEpicUseCase(status_overview(cwd, epics, runs), DetailFactFiles(epics, runs))
 
 
 def show_help(cwd: str, epics: str, runs: str) -> ShowHelpUseCase:
-    return ShowHelpUseCase(show_status(cwd, epics, runs), ProjectFiles(cwd, epics, runs), status_facts(cwd, epics, runs))
+    return ShowHelpUseCase(status_overview(cwd, epics, runs), ProjectFiles(cwd, epics, runs),
+                           status_facts(cwd, epics, runs))
 
 
 def reopen_story(cwd: str, epics: str, runs: str) -> ReopenStoryUseCase:
@@ -315,6 +352,12 @@ def show_story_kind(cwd: str) -> ShowStoryKindUseCase:
     return ShowStoryKindUseCase(StoryFiles(cwd))
 
 
+def repeats(cwd: str, runs: str, story: str) -> typing.List[typing.Tuple[str, int, typing.List[str]]]:
+    """The lines a story's change added more than once — what the tidy stage lifts into one place."""
+    from ..delivery.adapter.outgoing.files.repeats import repeats as found
+    return found(cwd, runs, story)
+
+
 def write_skeleton(cwd: str, runs: str) -> WriteSkeletonUseCase:
     return WriteSkeletonUseCase(HandOverSkeletonFiles(cwd, runs))
 
@@ -361,6 +404,10 @@ def stop_factory() -> StopFactoryUseCase:
     return StopFactoryUseCase(FactoryProcessFiles())
 
 
+def drain_factory() -> DrainFactoryUseCase:
+    return DrainFactoryUseCase(FactoryProcessFiles())
+
+
 def start_page() -> StartPageUseCase:
     return StartPageUseCase(FactoryProcessFiles())
 
@@ -379,3 +426,57 @@ def show_running_page() -> ShowRunningPageUseCase:
 
 def show_discovery(cwd: str) -> ShowDiscoveryUseCase:
     return ShowDiscoveryUseCase(DiscoveryListFiles(cwd), RequestFiles(cwd), StoryFiles(cwd))
+
+
+# --- the verbs dcf shares (WP-237): written by a command, committed alone, their event in the journal ----------------
+
+
+def verb_changes(cwd: str, runs: str) -> BacklogChangeFiles:
+    """The checkout's changes as a verb commits them: through the commit hook, under the main line's lock — waited for
+    a bounded time while integrate holds it, then refused, naming the holder."""
+    return BacklogChangeFiles(cwd, runs, lambda: None,
+                              MainLineLockFolder(lock_path(cwd, runs), "a verb of factory.sh", bounded_wait()).held)
+
+
+def answer_record(cwd: str, epics: str, runs: str) -> AnswerRecordUseCase:
+    return AnswerRecordUseCase(DecisionRecordFiles(cwd), verb_changes(cwd, runs), JournalEventPublisher(runs),
+                               FileTransactions(), StoryFiles(cwd, epics))
+
+
+def accept_or_correct(cwd: str, epics: str, runs: str) -> AcceptOrCorrectUseCase:
+    return AcceptOrCorrectUseCase(StoryFiles(cwd, epics), DecisionRecordFiles(cwd, epics), verb_changes(cwd, runs),
+                                  JournalEventPublisher(runs), FileTransactions())
+
+
+def release_checked(cwd: str, epics: str, runs: str, profile: typing.Mapping[str, typing.Any]) -> ReleaseCheckedUseCase:
+    from .gate_checks import check_backlog
+
+    stories = StoryFiles(cwd, epics)
+    contract = str(profile.get("contract", "")).strip()
+
+    def problems(story: StoryId) -> typing.List[str]:
+        checked = check_backlog(cwd, epics, profile).execute(CheckBacklogCommand(story))
+        found = [f.said.value for v in checked.verdicts for f in v.findings if f.state is FindingState.FAIL]
+        if contract.isdigit() and int(contract) >= REVIEW_CONTRACT.value:
+            facts = review_facts(cwd, stories.path_of(story), profile)
+            review = facts.review
+            if review is None:
+                found.append(f"no review — `/factory-backlog release` runs the fresh readers first and writes "
+                             f"`review.md` beside the story, `digest: {facts.digest.value}`")
+            elif review.standing is ReviewStanding.STALE:
+                found.append(f"`review.md` {review.why_stale().value} — the story's digest now is {facts.digest.value}")
+            elif review.open_rows:
+                found.append("`review.md` leaves rows open — " + "; ".join(row.value for row in review.open_rows))
+        return found
+
+    def stamp(story: StoryId) -> None:
+        if contract.isdigit():
+            write_story_fields(stories.path_of(story), **{APPROVED_CONTRACT_KEY: contract})
+
+    return ReleaseCheckedUseCase(stories, DecisionRecordFiles(cwd, epics), problems, stamp,
+                                 verb_changes(cwd, runs), JournalEventPublisher(runs), FileTransactions())
+
+
+def supersede_story(cwd: str, epics: str, runs: str) -> SupersedeStoryUseCase:
+    return SupersedeStoryUseCase(StoryFiles(cwd, epics), verb_changes(cwd, runs), JournalEventPublisher(runs),
+                                 FileTransactions())

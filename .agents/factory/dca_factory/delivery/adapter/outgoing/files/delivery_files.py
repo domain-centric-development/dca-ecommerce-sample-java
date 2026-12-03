@@ -1,12 +1,14 @@
 """What a delivery rests on, as files: the production code and the events it declares, the paths a document names, the
-plan's proposed terms and the glossaries, the review perspectives, the installed pipeline."""
+plan's proposed terms and the glossaries, the review's report, the installed pipeline."""
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import typing
 
+from .....sharedkernel.adapter.outgoing.platform.paths import relative
 from .....sharedkernel.adapter.outgoing.profile.profile_files import runs_top
 
 
@@ -40,9 +42,65 @@ def proposal_words(term: str) -> typing.Set[str]:
     return {w for w in words if w}
 
 
-def plan_proposals(plan: str) -> typing.List[str]:
-    """The terms a plan proposes under `## Glossary proposals`: the part before the colon of each list item."""
-    proposals: typing.List[str] = []
+#: From this contract on the plan writes its glossary proposals as a table — `| Term | Context | Definition |` — and
+#: the gate reads the term and the context from their cells; a plan held to an older contract wrote list items, read
+#: by `listed_proposals`.
+PROPOSAL_TABLE_CONTRACT = 45
+PROPOSAL_COLUMNS = ("term", "context", "definition")
+
+
+@dataclasses.dataclass(frozen=True)
+class GlossaryProposal:
+    """One term a plan proposes, with the context whose glossary takes it — "" for the story's own."""
+    term: str
+    context: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class PlanProposals:
+    """The plan's `## Glossary proposals`: the proposals read, and the lines in it that are no proposal of the form
+    the plan's contract prescribes — never dropped quietly."""
+    proposals: typing.Tuple[GlossaryProposal, ...]
+    unread: typing.Tuple[str, ...] = ()
+
+
+def plan_proposals(plan: str, contract: int) -> PlanProposals:
+    """The plan's glossary proposals as the plan held to <contract> wrote them: the table's cells by the header's
+    names from `PROPOSAL_TABLE_CONTRACT` on, the list items before it."""
+    lines = section_lines(plan)
+    if contract < PROPOSAL_TABLE_CONTRACT:
+        return PlanProposals(tuple(listed_proposals(lines)))
+    found: typing.List[GlossaryProposal] = []
+    unread: typing.List[str] = []
+    names: typing.List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("|"):
+            unread.append(stripped)
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if not names:
+            names = [c.lower() for c in cells]
+            if names[:2] != list(PROPOSAL_COLUMNS[:2]):
+                unread.append(stripped)
+                names = []
+            continue
+        if set("".join(cells)) <= set("-: "):
+            continue
+        cell = dict(zip(names, cells))
+        term = cell.get("term", "").strip("`*").strip()
+        if term:
+            found.append(GlossaryProposal(term, cell.get("context", "").strip("`").strip()))
+        else:
+            unread.append(stripped)
+    return PlanProposals(tuple(found), tuple(unread))
+
+
+def section_lines(plan: str) -> typing.List[str]:
+    """The lines under the plan's `## Glossary proposals`."""
+    lines: typing.List[str] = []
     collecting = False
     for line in plan.splitlines():
         if line.strip().lower().startswith("## glossary proposals"):
@@ -50,9 +108,28 @@ def plan_proposals(plan: str) -> typing.List[str]:
             continue
         if collecting and line.startswith("## "):
             break
-        if collecting and line.strip().startswith("-") and ":" in line:
-            proposals.append(line.strip()[1:].split(":", 1)[0].strip().strip("`*"))
-    return proposals
+        if collecting:
+            lines.append(line)
+    return lines
+
+
+#: Contract < 45 only: a listed proposal may name its context after its term — `- <term> — <context>: …` or
+#: `- <term> (<code>), <context>: …` — read from the head as those plans wrote it.
+LISTED_CONTEXT = re.compile(r"^(.*?)\s+[—–-]\s+`?([a-z][a-z0-9-]*)`?$")
+LISTED_CONTEXT_AFTER_CODE = re.compile(r"^(.*\))\s*,\s*`?([a-z][a-z0-9-]*)`?$")
+
+
+def listed_proposals(lines: typing.Sequence[str]) -> typing.List[GlossaryProposal]:
+    """The proposals of a plan held to a contract before `PROPOSAL_TABLE_CONTRACT`: the head before the colon of each
+    list item, read as it was then."""
+    found: typing.List[GlossaryProposal] = []
+    for line in lines:
+        if line.strip().startswith("-") and ":" in line:
+            head = line.strip()[1:].split(":", 1)[0].strip().strip("`*")
+            match = LISTED_CONTEXT.match(head) or LISTED_CONTEXT_AFTER_CODE.match(head)
+            found.append(GlossaryProposal(match.group(1).strip().strip("`*"), match.group(2)) if match
+                         else GlossaryProposal(head))
+    return found
 
 
 #: A source file of the project's code: the gate reads no profile key for where the code lives, so it reads every
@@ -76,17 +153,14 @@ def production_files(cwd: str) -> typing.List[str]:
         dirs[:] = sorted(d for d in dirs if d not in skipped and not d.startswith(".") and not TEST_DIR.search(d))
         for name in sorted(files):
             if CODE_FILE.search(name) and not TEST_FILE.search(name):
-                found.append(os.path.relpath(os.path.join(root, name), cwd).replace(os.sep, "/"))
+                found.append(relative(os.path.join(root, name), cwd))
     return found
 
 
-#: A review report carries its findings under these ranks (the review skills' own format).
+#: A review report carries its findings under these ranks (a review skill's own format, from before the one form).
 REVIEW_RANKS = ("must-fix", "should-fix", "nit")
 
 
-#: A markdown table row, split into its cells. The first cell names the thing, the **last**
-#: names how it was checked — the tables differ in width, so counting from the left is wrong.
-PATHLIKE = re.compile(r"`([\w./-]+\.[A-Za-z0-9]{1,6}(?::L?\d+(?:[-–:]\d+)?|#[\w.-]+)?)`")
 
 
 TEST_FILE = re.compile(

@@ -10,23 +10,30 @@ import contextlib
 import os
 import typing
 
-from ....domain.model.suite_run import CommandRun, RedLedger, SuiteCommands, SuiteRun, TestRun
-from ..files.decision_record_files import answered_decisions
+from ....domain.model.story_words import Count, Place
+from ....domain.model.story_state import Detail
+from ....domain.model.suite_run import CommandRun, FormatFix, RedLedger, SuiteCommands, SuiteRun, TestRun
+from ..files.decision_record_files import reaching
+from ..pipeline.stage_rows import stage_of
+from ....domain.model.stage import Role
 from ..files.design_files import read_invariant_rows
 from ..files.journal_files import journal_append
-from ..files.kept_files import read_red_digests, red_tree, red_tree_copy, tidy_moves, write_red_ledger
-from ..files.run_marks import verdict_in, write_mark
+from ..files.kept_files import red_tree, red_tree_copy, tidy_moves
+from ..files.red_ledger_files import append_proofs, proofs_of
+from ....domain.model.test_identity import ProofKind
+from ..files.run_marks import write_mark
+from ..files.hand_over_files import story_hand_over
 from ..files.signals import journal_signal
 from ..files.story_layout import file_digest
 from ..files.story_record import INVARIANT_BREAKS
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir
 from ..files.test_files import locate_tests
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import read_text
-from .breaks import apply_break, break_copy, break_patch, break_path, characterization_tests, qualify_selector
-from .commands import test_command_keys
+from .breaks import apply_break, break_copy, break_limit, stopped_at, break_patch, break_path, characterization_tests, qualify_selector
+from .commands import format_tree, tail, test_command_keys
 from .suite_runs import command_run, suite_commands, suite_run, SuiteOwner
 from .test_runs import red_ledger, run_tests, WholeRuns
-from ....application.shared.stage_runs import StageRuns
+from ....application.shared.stage_runs import StageRuns, Titles
 
 Mapping = typing.Mapping[str, typing.Sequence[str]]
 Located = typing.Mapping[str, str]
@@ -43,25 +50,26 @@ class StageRunFiles(StageRuns):
     def on(self, cwd: str) -> StageRunFiles:
         return StageRunFiles(cwd, self._runs, self._profile)
 
-    def tests(self, mapping: Mapping, located: Located, whole_for: typing.Iterable[str]
+    def tests(self, mapping: Mapping, located: Located, whole_for: typing.Iterable[str], titles: Titles
               ) -> typing.Tuple[TestRun, WholeRuns]:
-        return run_tests(self._profile, self._cwd, mapping, located, whole_for)
+        return run_tests(self._profile, self._cwd, mapping, located, whole_for, titles)
 
     def ledger(self, story: typing.Optional[str], red: bool, located: Located) -> RedLedger:
         return red_ledger(self._cwd, self._runs, story, red, located)
 
-    def digests(self, story: typing.Optional[str]) -> typing.Dict[str, typing.Optional[str]]:
-        return read_red_digests(self._runs, story or "")
-
-    def write_ledger(self, story: typing.Optional[str], selectors: typing.Collection[str], located: Located,
-                     kept: typing.Mapping[str, typing.Optional[str]]) -> None:
-        write_red_ledger(self._runs, story, selectors, located, self._cwd, kept)
+    def prove(self, story: typing.Optional[str], proofs: typing.Iterable[typing.Tuple[str, ProofKind]],
+              located: Located) -> None:
+        append_proofs(self._runs, story, proofs_of(self._cwd, proofs, located))
 
     def locate(self, mapping: Mapping) -> typing.Dict[str, str]:
         return locate_tests(self._cwd, mapping)[0] if mapping else {}
 
     def command(self, command: str) -> CommandRun:
-        return command_run(self._cwd, command)
+        return command_run(self._cwd, command, self._profile)
+
+    def format_fix(self, command: str) -> FormatFix:
+        code, output, files = format_tree(command, self._cwd)
+        return FormatFix(Detail(command), Count(code), Detail(tail(output)), tuple(Place(f) for f in files))
 
     def suite(self, key: str, command: str, story: typing.Optional[str], mapping: Mapping,
               already: typing.Optional[typing.Tuple[int, str, typing.Dict[typing.Tuple[str, str], str]]] = None,
@@ -82,10 +90,13 @@ class StageRunFiles(StageRuns):
         return os.path.relpath(break_path(self._runs, story, selector), self._cwd)
 
     def scratch(self) -> typing.ContextManager[typing.Tuple[str, str]]:
-        return break_copy(self._cwd)
+        return break_copy(self._cwd, break_limit(self._profile))
 
     def apply(self, copy: str, scratch: str, patch: str, reverse: bool = False) -> typing.Tuple[int, str]:
         return apply_break(copy, scratch, patch, reverse)
+
+    def stopped(self, copy: str) -> typing.Optional[int]:
+        return stopped_at(copy)
 
     def invariant_rows(self, story: str) -> typing.Optional[typing.List[typing.Tuple[str, typing.List[int], str]]]:
         path = os.path.join(self._runs, story, "tests.md")
@@ -120,7 +131,7 @@ class StageRunFiles(StageRuns):
         return frozenset(seen)
 
     def answered_tests(self, story: str) -> typing.List[str]:
-        return answered_decisions(self._cwd, story, "test")
+        return reaching(story, stage_of(Role.TESTS), cwd=self._cwd)
 
     def tidy_moves(self, story: str, located: Located) -> typing.List[str]:
         return tidy_moves(self._cwd, self._runs, story, dict(located))
@@ -139,5 +150,5 @@ class StageRunFiles(StageRuns):
         return [qualify_selector(sel, by_selector, self._cwd) for sel in characterization_tests(self._runs, story)]
 
     def judge_verdict(self, story: str) -> Judged:
-        path = os.path.join(self._runs, story, "judge.md")
-        return judged_of(verdict_in(read_text(path)) if os.path.isfile(path) else "")
+        judged = story_hand_over(self._runs, story, stage_of(Role.JUDGES))
+        return judged_of(judged.verdict.value if judged is not None else "")

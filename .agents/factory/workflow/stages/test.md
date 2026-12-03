@@ -14,10 +14,24 @@ traits:
 - tested
 - red
 - lists
+- writes
 - in_order
 sizes:
 - plan.md
 - tests.md
+takes:
+  test-defect: story journey adopt
+  weak-test: story journey adopt
+  code-defect: journey adopt
+shell:
+- git apply --check
+- git rm
+- git mv
+carries:
+- brief
+- needs_human
+- contradiction
+- applied
 ---
 
 # test
@@ -28,14 +42,13 @@ Writes a test per criterion at the level the plan gives it, plus unit tests for 
 
 Read what every stage is told first (its file: in the prompt).
 
-Input, nothing else: the story, `.dca-factory/runs/<story>/plan.md`, and `## Qualities` / `## Look and feel` of
+Input, nothing else: the story, `.dca-factory/runs/<story>/plan.md` with its `amendments.md`, and `## Qualities` / `## Look and feel` of
 `product/overview.md` (or `product:`) where the plan says a criterion touches them. Open the plan's `## Files` first;
 search only for the rest.
 Output: the test sources and `.dca-factory/runs/<story>/tests.md`. **No** production behaviour.
 
 ## Do
 
-<!-- rule: STAGE-TEST-1 -->
 <!-- rule: STAGE-TEST-2 -->
 <!-- rule: STAGE-TEST-2A -->
 <!-- rule: STAGE-TEST-2B -->
@@ -48,7 +61,6 @@ Output: the test sources and `.dca-factory/runs/<story>/tests.md`. **No** produc
 <!-- rule: STAGE-TEST-6 -->
 <!-- rule: STAGE-TEST-7 -->
 <!-- rule: STAGE-TEST-8 -->
-<!-- rule: STAGE-TEST-9 -->
 
 ## Ask, do not recall
 
@@ -57,6 +69,8 @@ Output: the test sources and `.dca-factory/runs/<story>/tests.md`. **No** produc
 ## Who carries this stage
 
 `carrier.test: <name>`: use that skill or agent; none in this tool → do the stage as written here and say so in your file.
+A skill under *The skills you load* whose rules carry ids (`{#<skill>/<slug>}`) is a rule set: the review checks
+the change against the rule sets of the stages that write it — write by yours.
 
 ## The tests file
 
@@ -64,6 +78,12 @@ Output: the test sources and `.dca-factory/runs/<story>/tests.md`. **No** produc
 nothing else from the file:
 
 ```markdown
+---
+brief: <digest>                   (the runner writes it; keep it)
+needs_human:                      (a `- <story>-<nn>` line per decision record — only when the run must stop)
+contradiction:                    (only when the specification contradicting itself is why you ask)
+applied:                          (a `- <story>-<nn>` line per answered record you applied)
+---
 # Tests — <story id>
 
 <!-- gate:tests -->
@@ -94,9 +114,9 @@ nothing else from the file:
 - `## Clauses`: every `Then` and each `And` after it, with the asserting line in a test mapped to that criterion and
   its level. Fill after the tests are written and formatted. Refused: a clause without a line, a line asserting
   nothing, a stored-state clause at `adapter` level. A missing `And` row = a missing assertion: write it, then the row.
-- `## Files`: when your changes are done run `factory-cli.py --files-skeleton <story> test` (creates the file or adds
-  missing paths); never type the list. Fill `gate:tests` first, **then** run the gate — a bare skeleton is refused
-  and wastes a suite run.
+- `## Files`: the pipeline's — never type the list. The gate adds every file you changed that it does not name, a
+  compile stub included, before it checks it; `factory-cli.py --files-skeleton <story> test` writes it earlier, with
+  the `## Invariants` and `## Clauses` rows. Fill `gate:tests` first, **then** run the gate — a bare skeleton is refused and wastes a suite run.
 - At least one row per criterion. A criterion without a test goes under `uncovered`, never silently missing: the
   build gate fails only on what a test covers.
 
@@ -114,8 +134,5 @@ Ask nobody.
 
 ## Do not
 
-<!-- rule: STAGE-TEST-NOT1 -->
 <!-- rule: STAGE-TEST-NOT2 -->
-<!-- rule: STAGE-TEST-NOT3 -->
 <!-- rule: STAGE-TEST-NOT4 -->
-<!-- rule: STAGE-TEST-NOT5 -->

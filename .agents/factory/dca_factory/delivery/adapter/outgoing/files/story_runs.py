@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .red_ledger_files import RED_LEDGER
 from ....domain.model.stage import Role
 from ..pipeline.stage_rows import stage_of
 
@@ -12,6 +13,7 @@ from ..git.integration import MAIN_TESTS
 from .kept_files import TESTS_BASELINE
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import MarkdownError, read_front_matter
 from .....sharedkernel.adapter.outgoing.profile.profile_files import evidence_dir
+from .....sharedkernel.adapter.outgoing.platform.files import append_utf8
 from .....sharedkernel.adapter.outgoing.markdown.front_matter import GateError
 from ..pipeline.stage_rows import stage_files
 from ....application.schedule.stand_story import stand_story
@@ -26,7 +28,7 @@ from ....application.shared.story_runs import StoryRuns
 
 #: What the gate and the runner keep in a story's evidence folder that a new pass starts without: the red ledger, the
 #: story's digest, the tests baseline, the round count, the base tree and the red tree. The journal and the snapshots carry on.
-PASS_MARKS = (".tests-red", STORY_DIGEST, TESTS_BASELINE, ".rounds", "base-tree", "red-tree", STAGES_MADE, MAIN_TESTS)
+PASS_MARKS = (RED_LEDGER, STORY_DIGEST, TESTS_BASELINE, ".rounds", "base-tree", "red-tree", STAGES_MADE, MAIN_TESTS)
 
 #: Where `--prove` keeps the claim it took out of the story: one line in the story's evidence.
 CLAIM_FILE = "claim"
@@ -86,6 +88,5 @@ class StoryRunFiles(StoryRuns):
         evidence = evidence_dir(self._runs, story.value)
         os.makedirs(evidence, exist_ok=True)
         path = os.path.join(evidence, CLAIM_FILE)
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(f"{at.value}\tdelivered_by={claim.by.line().value or 'unknown'}\tdelivered={claim.on.value}\n")
+        append_utf8(path, f"{at.value}\tdelivered_by={claim.by.line().value or 'unknown'}\tdelivered={claim.on.value}\n")
         return path

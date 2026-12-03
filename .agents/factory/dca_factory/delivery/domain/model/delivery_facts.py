@@ -14,10 +14,9 @@ from .story_words import Count, Place
 
 
 class Unobserved(enum.Enum):
-    """Why a stage's changes cannot be held to its list: the stage is still open, no record was taken, or the
-    record says why it saw nothing."""
+    """Why a stage's changes cannot be held to its list: no observation of its window was taken, or the observation
+    says why it saw nothing. An open window is no reason: it is read against the tree as it is."""
 
-    STAGE_OPEN = "stage open"
     NO_RECORD = "no record"
     NOT_OBSERVED = "not observed"
 
@@ -84,14 +83,16 @@ class DocumentFacts(Value):
         return self._asks
 
 
-class ReviewFacts(Value):
-    """The review perspectives: the ones with a report, without a file, with a file that is no report — and the
-    perspectives the judge's confirmed findings name that the profile does not know (`unknown`)."""
+class PerspectiveReports(Value):
+    """The review's report: read, without a file, a file that is no report — and the perspectives the judge's confirmed
+    findings name that the profile does not know (`unknown`), and the report the sift refused twice as not in the review
+    skill's format (`refused` — the judge ran its passes itself). Each tuple names the report, or is empty."""
 
     read: typing.Tuple[Detail, ...]
     missing: typing.Tuple[Detail, ...]
     malformed: typing.Tuple[Detail, ...]
     unknown: typing.Tuple[Detail, ...] = ()
+    refused: typing.Tuple[Detail, ...] = ()
 
 
 class ClassedFinding(Value):

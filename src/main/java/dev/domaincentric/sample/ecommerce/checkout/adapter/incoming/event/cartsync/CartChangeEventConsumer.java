@@ -55,20 +55,20 @@ public class CartChangeEventConsumer {
     syncCheckoutSession(event.cartId().toString());
   }
 
+  /**
+   * Syncs the checkout session of the cart. The use case declares no failure; one it raises all the
+   * same travels on to the listener's delivery, which keeps the event for another attempt.
+   */
   private void syncCheckoutSession(final String cartId) {
-    try {
-      final var response =
-          syncCheckoutWithCartUseCase.execute(new SyncCheckoutWithCartCommand(cartId));
+    final var response =
+        syncCheckoutWithCartUseCase.execute(new SyncCheckoutWithCartCommand(cartId));
 
-      if (response.synced()) {
-        logger.info(
-            "Checkout session {} synced with cart {} - {} items",
-            response.sessionId(),
-            cartId,
-            response.itemCount());
-      }
-    } catch (Exception e) {
-      logger.error("Failed to sync checkout session with cart {}: {}", cartId, e.getMessage(), e);
+    if (response.synced()) {
+      logger.info(
+          "Checkout session {} synced with cart {} - {} items",
+          response.sessionId(),
+          cartId,
+          response.itemCount());
     }
   }
 }

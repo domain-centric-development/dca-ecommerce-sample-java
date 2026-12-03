@@ -12,13 +12,14 @@ import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
 import sys
 import tempfile
 import typing
 
 from ....domain.model.reach import Reach
+from .....sharedkernel.adapter.outgoing.platform.files import read_utf8, write_utf8
+from .....sharedkernel.adapter.outgoing.platform.paths import at_or_below, posix
+from .....sharedkernel.adapter.outgoing.platform.processes import TimeoutExpired, run, which
 
 
 class Tool(typing.NamedTuple):
@@ -49,6 +50,10 @@ class Tool(typing.NamedTuple):
     plugin_home: str = ""     #: where it keeps the plugins it loads, from the home — read by a run, never edited
     credentials: typing.Tuple[str, ...] = ()  #: the variables it signs in with — kept for a run that gets no other
                               #: secret (a story whose text came from outside), or the tool could not start
+    session_key: str = ""     #: the field of its stream that names the session (`stream_session`)
+    reports_session: bool = False  #: a process that continued a session reports usage for the whole session — read
+                              #: by `update` where it corrects the journal of a runner that resumed tidy
+                              #: (`resumed_usage`); no runner resumes a session now
 
 
 def codex_profile() -> typing.Tuple[str, ...]:
@@ -75,7 +80,8 @@ TOOLS = (
          usage="claude-json", skills=".claude/skills", model_flag="--model", args_env="FACTORY_CLAUDE_ARGS",
          add_dirs="all", deny=True, allow_list=True, effort=("--effort", "{level}"), default_model="opus",
          plugins=True, plugin_home=".claude/plugins",
-         credentials=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")),
+         credentials=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
+         session_key="session_id", reports_session=True),
     # The user's config.toml (MCP servers, profiles, a model) stays out; the login does not. stdin is closed by the
     # runner: `codex exec` also reads a prompt from stdin, and an unattended run has none.
     Tool("codex", ("codex", "exec", "--json", *codex_profile()),
@@ -84,7 +90,8 @@ TOOLS = (
          add_dirs="writable", effort=("-c", 'model_reasoning_effort="{level}"'),
          online=("-c", "permissions.factory.network.enabled=true"),
          offline=("-c", "permissions.factory.network.enabled=false"),
-         credentials=("OPENAI_API_KEY", "CODEX_API_KEY")),
+         credentials=("OPENAI_API_KEY", "CODEX_API_KEY"),
+         session_key="thread_id"),
     # `opencode run` otherwise attaches to a background service started with another configuration: the permission
     # block, the isolation and the model would be that process's. A config folder of its own keeps the person's
     # opencode.json, plugins and MCP servers out; the login lives in the data folder and stays (probed 2.0.20).
@@ -92,7 +99,8 @@ TOOLS = (
          help=("opencode", "run", "--help"), isolation=(), isolation_env=(("OPENCODE_CONFIG_DIR", "{empty}"),),
          usage="opencode-json", skills=".opencode/skills", model_flag="-m", args_env="FACTORY_OPENCODE_ARGS",
          add_dirs="permission", permission_env="OPENCODE_CONFIG_CONTENT",
-         credentials=("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")),
+         credentials=("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"),
+         session_key="sessionID"),
 )
 
 
@@ -112,31 +120,28 @@ def tool_help(tool: Tool) -> str:
     stand_in = os.environ.get(f"FACTORY_TOOL_HELP_{tool.name.upper()}")
     if stand_in is not None:
         return stand_in
-    binary = shutil.which(tool.help[0])
+    binary = which(tool.help[0])
     if not binary:
         return ""
     stat = os.stat(binary)
     key = f"{os.path.realpath(binary)}|{stat.st_size}|{int(stat.st_mtime)}|{' '.join(tool.help[1:])}"
     cache = os.path.join(tempfile.gettempdir(), f"dca-factory-probes-{os.getuid() if hasattr(os, 'getuid') else 0}.json")
     try:
-        with open(cache, encoding="utf-8") as handle:
-            known = json.load(handle)
+        known = json.loads(read_utf8(cache))
     except (OSError, ValueError):
         known = {}
     if key in known:
         return known[key]
     try:
-        done = subprocess.run([binary, *tool.help[1:]], capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
+        done = run([binary, *tool.help[1:]], timeout=30)
+    except (OSError, TimeoutExpired):
         return ""                                  # not kept: the next stage probes again
-    text = done.stdout + done.stderr
-    if done.returncode == 0 and text.strip():
+    text = done.both
+    if done.code == 0 and text.strip():
         known[key] = text
         with contextlib.suppress(OSError):
             temporary = f"{cache}.{os.getpid()}"
-            with open(temporary, "w", encoding="utf-8") as handle:
-                json.dump(known, handle)
+            write_utf8(temporary, json.dumps(known))
             os.replace(temporary, cache)
     return text
 
@@ -166,7 +171,37 @@ def isolation_args(tool: Tool, web: bool = False) -> typing.List[str]:
     for group in tool.isolation:
         if not help_text or has_flag(help_text, group[0]):
             words += [word.replace("{stage_tools}", STAGE_TOOLS + ("," + WEB_TOOLS if web else "")) for word in group]
-    return words
+    return with_kept_hooks(words)
+
+
+#: The person's hooks a stage keeps although it reads no user settings: a settings file with a `hooks` object only —
+#: measuring a run's tokens, say — named by FACTORY_CLAUDE_HOOKS, else `~/.claude/factory-hooks.json` where it exists.
+HOOKS_FILE = os.path.join("~", ".claude", "factory-hooks.json")
+
+
+def kept_hooks() -> typing.Dict[str, typing.Any]:
+    """The `hooks` of the person's hook file for stages — {} where there is none or it does not read as JSON."""
+    path = os.path.expanduser(os.environ.get("FACTORY_CLAUDE_HOOKS") or HOOKS_FILE)
+    try:
+        hooks = json.loads(read_utf8(path)).get("hooks")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return hooks if isinstance(hooks, dict) else {}
+
+
+def with_kept_hooks(words: typing.List[str]) -> typing.List[str]:
+    """<words> with the person's kept hooks merged into the stage's `--settings` JSON: one settings object, so the
+    isolation's own keys stay as they are and only the hooks are added."""
+    hooks = kept_hooks()
+    if not hooks or "--settings" not in words:
+        return words
+    at = words.index("--settings") + 1
+    try:
+        settings = json.loads(words[at])
+    except (IndexError, ValueError):
+        return words
+    settings["hooks"] = hooks
+    return words[:at] + [json.dumps(settings, separators=(",", ":"))] + words[at + 1:]
 
 
 def unprobed_flags(tool: Tool) -> typing.Optional[typing.Tuple[typing.List[str], typing.List[str]]]:
@@ -184,9 +219,43 @@ def unprobed_flags(tool: Tool) -> typing.Optional[typing.Tuple[typing.List[str],
     return missing(flags), missing(group[0] for group in tool.isolation)
 
 
+def checkout_walls(home: str, cwd: str, linked: typing.Iterable[str]) -> typing.List[str]:
+    """What a stage working in its own checkout <cwd> may not edit of the main checkout <home>: every path of it but
+    the stage's checkout, the folders linked to the stage (<linked>, where it writes its hand-overs and records) and
+    the git folder git itself writes to — the fewest paths that cover the rest, a folder as `<folder>/**`, a file as
+    itself, absolute. None when the stage works in the main checkout."""
+    home, cwd = os.path.abspath(home), os.path.abspath(cwd)
+    if os.path.normcase(home) == os.path.normcase(cwd):
+        return []
+    open_paths = [cwd, *(os.path.abspath(p) for p in linked), os.path.join(home, ".git")]
+
+    inside = at_or_below
+
+    walls: typing.List[str] = []
+    def walk(folder: str) -> None:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(folder, name)
+            if any(inside(path, p) for p in open_paths):
+                continue
+            if any(inside(p, path) for p in open_paths) and os.path.isdir(path) and not os.path.islink(path):
+                walk(path)
+                continue
+            shown = posix(path)
+            walls.append(f"{shown}/**" if os.path.isdir(path) else shown)
+    if inside(cwd, home) or any(inside(os.path.abspath(p), home) for p in linked):
+        walk(home)
+    else:
+        walls.append(posix(home) + "/**")
+    return walls
+
+
 def permission_block(allowed: str, protected: typing.Iterable[str], linked: typing.Iterable[str],
                      cwd: typing.Optional[str] = None, home: typing.Optional[str] = None, web: bool = False,
-                     guarded: typing.Iterable[str] = ()) -> str:
+                     guarded: typing.Iterable[str] = (), walled: typing.Iterable[str] = ()) -> str:
     """OpenCode's permission block: the same shell as Claude's allow-list; every edit allowed but under the protected
     folders, which its edit rules match relative to the project (an absolute pattern matches nothing there — probed
     2.0.20); the linked folders as external ones it may use, and the protected ones among them refused there."""
@@ -202,16 +271,19 @@ def permission_block(allowed: str, protected: typing.Iterable[str], linked: typi
         absolute = os.path.abspath(folder)
         inside = os.path.relpath(absolute, home)
         if not inside.startswith(".."):
-            edit[inside.replace(os.sep, "/") + "/**"] = "deny"          # the project's, and a worktree's link of it
+            edit[posix(inside) + "/**"] = "deny"          # the project's, and a worktree's link of it
         if os.path.relpath(absolute, cwd).startswith(".."):
             # named as the folder was given, with `/`: on Windows abspath puts a drive and `\` on a `/home/…` path
-            named = folder if folder.startswith("/") else absolute.replace(os.sep, "/")
+            named = folder if folder.startswith("/") else posix(absolute)
             external[named.rstrip("/") + "/**"] = "deny"                # the main checkout's, named by its path
     # what judges a stage — a file or a glob, as the profile's `guarded:` names it — matched the same way
     for path in (g for g in guarded if g):
         inside = os.path.relpath(path, home) if os.path.isabs(path) else path
         if not inside.startswith(".."):
-            edit[inside.replace(os.sep, "/")] = "deny"
+            edit[posix(inside)] = "deny"
+    # the main checkout outside the stage's own (`checkout_walls`): outside its project, refused by its path
+    for path in (w for w in walled if w):
+        external[path] = "deny"
     web_tools = "allow" if web else "deny"
     return json.dumps({"permission": {"bash": bash, "edit": edit, "external_directory": external,
                                       "webfetch": web_tools, "websearch": web_tools}})
@@ -220,18 +292,21 @@ def permission_block(allowed: str, protected: typing.Iterable[str], linked: typi
 def tool_command(tool: Tool, model: str = "", writable: typing.Sequence[str] = (), readable: typing.Sequence[str] = (),
                  protected: typing.Sequence[str] = (), allowed: str = "",
                  effort: str = "", offline: bool = False,
-                 web: bool = False, guarded: typing.Sequence[str] = ()) -> typing.Tuple[typing.Dict[str, str], typing.List[str]]:
+                 web: bool = False, guarded: typing.Sequence[str] = (),
+                 walled: typing.Sequence[str] = ()) -> typing.Tuple[typing.Dict[str, str], typing.List[str]]:
     """What starts one stage with this tool: the variables it is started with and its arguments, the prompt not
     among them — the caller appends it. `offline`: a request's run, which gets no network; `web`: one that researches
     the web, a discovery's, which gets the tools for it (WP-184); `guarded`: the files and globs that judge a stage,
-    absolute, refused to every editing tool as the protected folders are."""
+    absolute, refused to every editing tool as the protected folders are; `walled`: the main checkout outside the
+    stage's own (`checkout_walls`), refused to every editing tool — a tool whose sandbox already confines writes to its working folders (codex) needs none."""
     # a variable the person set is theirs and wins — a config folder that carries their local providers, say
     env = {name: value.replace("{empty}", empty_folder()) for name, value in tool.isolation_env
            if os.environ.get("FACTORY_ISOLATION", "on") != "off" and not os.environ.get(name)}
     if tool.permission_env:
         block = os.environ.get(tool.permission_env, "")
         if not block and os.environ.get("FACTORY_OPENCODE_PERMISSIONS", "on") != "off":
-            block = permission_block(allowed, protected, [*writable, *readable], web=web, guarded=guarded)
+            block = permission_block(allowed, protected, [*writable, *readable], web=web, guarded=guarded,
+                                     walled=walled)
         env[tool.permission_env] = block
     argv = list(tool.command) + list(tool.offline if offline else tool.online)
     if tool.allow_list:
@@ -239,9 +314,9 @@ def tool_command(tool: Tool, model: str = "", writable: typing.Sequence[str] = (
     if tool.add_dirs in ("all", "writable"):
         for folder in [*writable, *(readable if tool.add_dirs == "all" else ())]:
             argv += ["--add-dir", folder]
-    if tool.deny and (protected or guarded):
+    if tool.deny and (protected or guarded or walled):
         argv += ["--disallowedTools", ",".join([*(f"Edit(//{d.lstrip('/')}/**)" for d in protected),
-                                                *(f"Edit(//{g.lstrip('/')})" for g in guarded)])]
+                                                *(f"Edit(//{g.lstrip('/')})" for g in (*guarded, *walled))])]
     argv += isolation_args(tool, web)
     if model:
         argv += [tool.model_flag, model]

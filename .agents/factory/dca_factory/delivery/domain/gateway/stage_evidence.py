@@ -9,24 +9,28 @@ import typing
 
 from ....building_blocks import DomainGateway
 from ..model.decision_record import RecordId
+from ..model.hand_over import HandOverBlock
 from ..model.stage import StageName
 from ..model.decision_record import DecisionRecord, JudgedDefect, RoundQuestion
-from ..model.story import Story
-from ..model.backlog_facts import DecidedRecord, DecisionsFacts, EpicFacts, OutcomeFacts, ProposalFacts, RowState
+from ..model.story import Story, StoryId
+from ..model.backlog_facts import DecisionsFacts, EpicFacts, OutcomeFacts, ProposalFacts, RowState
 from ..model.brief_facts import BriefFacts, OwnedFacts, RoundsRecord
 from ..model.delivery_facts import (
-    ClassedFinding, DocumentFacts, Integration, MainTests, PipelineFacts, ReviewFacts, StageChanges, StoryCommit,
+    ClassedFinding, DocumentFacts, Integration, MainTests, PerspectiveReports, PipelineFacts, StageChanges, StoryCommit,
     StoryPass)
 from ..model.guarded import GuardedFacts
-from ..model.design_facts import ChangedDomainType, ContextMapFacts, ElementRules, InvariantFacts, PortName
-from ..model.plan_facts import HandOverName, HandOverSize, PlanAdoption, PlanLevels, PlannedFile, PlanOrigin
-from ..model.profile_facts import GateRelease, InstructionFile, ModelKey, ProfileText, UnknownKey
+from ..model.design_facts import ChangedDomainType, ContextMapFacts, InvariantFacts, PortName
+from ..model.plan_facts import (
+    Amendments, HandOverName, HandOverSize, PlanAdoption, PlanFactsHeld, PlanLevels, PlannedFile, PlanOrigin)
+from ..model.profile_facts import ContractNumber, GateRelease, InstructionFile, ModelKey, ProfileText, UnknownKey
 from ..model.story_words import Count, Place, RowId, Selector
 from ..model.suite_run import CommandKey
 from ..model.test_facts import (
-    AssertionFact, ClauseRow, KeptTests, MappedTest, PlannedTestChange, RedProof, SpecDelta, SpecTests, TestSource)
+    AssertionFact, ClauseRow, KeptTests, MappedTest, PlannedTestChange, RedProof, SpecDelta, SpecShape, SpecTests, TestSource)
 from ..model.story import StoryId
 from ..model.story_state import Detail
+from ..model.strange_word import StrangeWord
+from ..model.story_review import ReviewFacts
 
 
 class StageEvidence(DomainGateway, typing.Protocol):
@@ -62,6 +66,10 @@ class StageEvidence(DomainGateway, typing.Protocol):
         """The brief <stage> was given and the one its hand-over <hand_over> names."""
         ...
 
+    def hand_over(self, story: StoryId, stage: StageName, hand_over: HandOverName) -> typing.Optional[HandOverBlock]:
+        """What <stage>'s hand-over <hand_over> says in its block — None where the stage wrote none."""
+        ...
+
     def context_map(self) -> ContextMapFacts:
         ...
 
@@ -89,6 +97,14 @@ class StageEvidence(DomainGateway, typing.Protocol):
         """The defects the judge's last verdict confirmed, as its `## Confirmed defects` table lists them."""
         ...
 
+    def named_causes(self, story: StoryId, stage: StageName) -> typing.Optional[Count]:
+        """How many causes the stage's hand-over names in its block (`causes:`) — None where it wrote none."""
+        ...
+
+    def judge_sent_back(self, story: Story) -> bool:
+        """Whether the judge's last verdict sent the story back — the stages run a round."""
+        ...
+
     def decision_records(self, story: Story) -> typing.Sequence[DecisionRecord]:
         """The story's decision records, in id order — none where the store cannot be read (`decisions` says why)."""
         ...
@@ -105,6 +121,11 @@ class StageEvidence(DomainGateway, typing.Protocol):
         """The levels the story's plan gave — None where it has no plan yet."""
         ...
 
+    def plan_facts(self, story: Story) -> typing.Optional[PlanFactsHeld]:
+        """The facts the plan skeleton renders for the story, against the plan's `## Context` and `## Changes` —
+        None where it has no plan yet."""
+        ...
+
     def plan_origin(self, story: StoryId) -> PlanOrigin:
         """Under which contract the plan as it stands came about: the stamp of the passing plan gate that saw it."""
         ...
@@ -114,8 +135,10 @@ class StageEvidence(DomainGateway, typing.Protocol):
         """The hand-overs of these names the story's run holds, with the bytes the stage wrote of each."""
         ...
 
-    def build_invariants(self, story: Story) -> typing.Tuple[ElementRules, ...]:
-        """The invariants lines the build stage's file adds for types the plan did not weigh — none where it adds none."""
+    def amendments(self, story: StoryId, held_to: ContractNumber) -> Amendments:
+        """What the stages after the plan amended of it — `amendments.md` of the run; a plan held to a contract before
+        the file (`AMENDMENTS_CONTRACT`) also has its amendments where its contract kept them (build.md's
+        `## Invariants` and `## Plan changes`, tests.md's `## Plan changes`)."""
         ...
 
     def changed_domain_types(self, story: Story) -> typing.Optional[typing.Tuple[ChangedDomainType, ...]]:
@@ -164,15 +187,7 @@ class StageEvidence(DomainGateway, typing.Protocol):
         """The tests that existed before the story against their baseline — None where no baseline was taken."""
         ...
 
-    def decided_tests(self, story: StoryId) -> typing.Tuple[DecidedRecord, ...]:
-        """The answered decisions a test stage or a build stage asked."""
-        ...
-
     def planned_test_changes(self, story: StoryId) -> typing.Tuple[PlannedTestChange, ...]:
-        ...
-
-    def answered_records(self, story: StoryId) -> typing.FrozenSet[RecordId]:
-        """The story's records that are answered or applied — none where its records cannot be read."""
         ...
 
     def red_proof(self, story: StoryId, stage: StageName,
@@ -182,6 +197,24 @@ class StageEvidence(DomainGateway, typing.Protocol):
 
     def spec_delta(self, story: Story) -> typing.Optional[SpecDelta]:
         """The plan's spec delta as the spec reads it — None where there is no plan or the story changes no spec."""
+        ...
+
+    def spec_shape(self, story: Story) -> typing.Optional[SpecShape]:
+        """Every context's spec checked for its shape — files, keys, each feature's glossary entry — on the main line
+        and where the story stands; None where neither can be read."""
+        ...
+
+    def strange_words(self, story: Story) -> typing.Tuple[StrangeWord, ...]:
+        """The words of the story's `publishes:` and of its criteria's backticked code words that its source does not
+        know — an event the context's glossary lacks, a profile key the schema lacks."""
+        ...
+
+    def dependency_graph(self) -> typing.Mapping[StoryId, typing.Tuple[StoryId, ...]]:
+        """Every story of the backlog with its `depends_on:` — the backlog read as one graph."""
+        ...
+
+    def review_facts(self, story: Story) -> ReviewFacts:
+        """The contract the story was released under (`approved_contract:`) and its review record (`review.md`)."""
         ...
 
     def spec_backing(self, story: Story) -> typing.Optional[Detail]:
@@ -211,7 +244,7 @@ class StageEvidence(DomainGateway, typing.Protocol):
         """The plan's proposed terms against the glossaries — None where the plan proposes none."""
         ...
 
-    def reviews(self, story: StoryId) -> ReviewFacts:
+    def reviews(self, story: StoryId) -> PerspectiveReports:
         ...
 
     def finding_classes(self, story: StoryId) -> typing.Tuple[ClassedFinding, ...]:

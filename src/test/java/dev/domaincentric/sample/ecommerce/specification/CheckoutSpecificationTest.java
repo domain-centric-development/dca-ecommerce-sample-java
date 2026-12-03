@@ -46,10 +46,13 @@ class CheckoutSpecificationTest {
     // below. The behaviour cases carry an id only: a transition or a race is not a number, and a
     // flag
     // standing in for one would say less than it looks like. Their fixture uses the defaults.
+    // The repository hands out copies, as a database does: the session is stored ready, and every
+    // state the case asserts is read back
     var f = new Fixture(vector);
     var session = f.start();
     ready(session);
     session.clearDomainEvents();
+    f.repository.save(session);
     switch (id) {
       case "checkout.snapshot.unchanged-after-cart-edit",
           "checkout.cart-edit.does-not-create-session" -> {
@@ -81,10 +84,11 @@ class CheckoutSpecificationTest {
       case "checkout.restart.supersedes-open-session", "checkout.superseded.confirm-rejected" -> {
         var next = f.start();
         assertNotEquals(session.id(), next.id());
-        assertEquals(CheckoutSessionStatus.SUPERSEDED, session.status());
+        assertEquals(CheckoutSessionStatus.SUPERSEDED, f.stored(session).status());
+        int events = f.events.published.size();
         assertInstanceOf(
             ConfirmCheckoutResult.CheckoutNotModifiable.class, f.attemptConfirm(session));
-        assertTrue(session.domainEvents().isEmpty());
+        assertEquals(events, f.events.published.size());
       }
       case "checkout.abandon.preserves-cart" -> {
         String snapshot = f.cart.items().get(0).positionSnapshot();
@@ -96,7 +100,7 @@ class CheckoutSpecificationTest {
       }
       case "checkout.completed.not-superseded" -> {
         f.confirm(session);
-        var completed = StoredCheckoutSessions.completed(session, "order");
+        var completed = StoredCheckoutSessions.completed(f.stored(session), "order");
         f.repository.save(completed);
         f.start();
         assertEquals(
@@ -117,8 +121,9 @@ class CheckoutSpecificationTest {
         assertEquals(
             vector.path("errors").asInt(),
             failure instanceof ConfirmCheckoutResult.PriceChangedSinceReview ? 1 : 0);
-        assertEquals(CheckoutSessionStatus.ACTIVE, session.status());
-        assertEquals(totals, session.totals());
+        var stored = f.stored(session);
+        assertEquals(CheckoutSessionStatus.ACTIVE, stored.status());
+        assertEquals(totals, stored.totals());
         assertTrue(session.domainEvents().isEmpty());
         assertEquals(events, f.events.published.size());
       }
@@ -137,8 +142,9 @@ class CheckoutSpecificationTest {
         assertEquals(f.product, failure.validation().errors().get(0).productId());
         assertFalse(vector.path("accept").asBoolean());
         assertEquals(vector.path("errors").asInt(), failure.validation().errors().size());
-        assertEquals(CheckoutSessionStatus.ACTIVE, session.status());
-        assertEquals(totals, session.totals());
+        var stored = f.stored(session);
+        assertEquals(CheckoutSessionStatus.ACTIVE, stored.status());
+        assertEquals(totals, stored.totals());
         assertTrue(session.domainEvents().isEmpty());
         assertEquals(events, f.events.published.size());
       }
@@ -183,11 +189,11 @@ class CheckoutSpecificationTest {
       first.get(5, TimeUnit.SECONDS);
       if (confirmationWins) {
         second.get(5, TimeUnit.SECONDS);
-        assertEquals(CheckoutSessionStatus.CONFIRMED, session.status());
+        assertEquals(CheckoutSessionStatus.CONFIRMED, f.stored(session).status());
       } else {
         assertInstanceOf(
             ConfirmCheckoutResult.CheckoutNotModifiable.class, second.get(5, TimeUnit.SECONDS));
-        assertEquals(CheckoutSessionStatus.SUPERSEDED, session.status());
+        assertEquals(CheckoutSessionStatus.SUPERSEDED, f.stored(session).status());
       }
     } finally {
       f.events.release.countDown();
@@ -239,6 +245,11 @@ class CheckoutSpecificationTest {
                       new InMemoryTransactionBoundary())
                   .execute(new StartCheckoutCommand(cart.id().value(), cart.customerId().value())));
       return repository.findById(CheckoutSessionId.of(result.sessionId())).orElseThrow();
+    }
+
+    /** The session as the repository holds it now. */
+    CheckoutSession stored(CheckoutSession session) {
+      return repository.findById(session.id()).orElseThrow();
     }
 
     /** Places the order, which must be placed. */

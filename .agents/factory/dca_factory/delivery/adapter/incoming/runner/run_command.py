@@ -2,8 +2,9 @@
 signals, the exit codes —, the run itself built by the composition root (`infrastructure/runner.py`).
 
 Exit codes: 0 the story ran through, 1 a failure, 2 a usage error, 3 it stopped for a decision, 4 at --max-stages or
---story-budget, 5 another worker holds the checkout, 7 the pipeline or a person's file changed under it, 124 a stage
-ran past its time limit is reported as a failure (1), 129/130/143 a hang-up, an interrupt, a TERM.
+--story-budget, 5 another worker holds the checkout, 7 the pipeline or a person's file changed under it, 8 the fresh
+readers read its stale review again (a `reread` request the factory works before it runs again), 124 a stage ran past
+its time limit is reported as a failure (1), 129/130/143 a hang-up, an interrupt, a TERM.
 """
 
 from __future__ import annotations
@@ -16,8 +17,9 @@ import sys
 import typing
 
 from ....application.shared.run_stop import SIGNAL_EXITS, Stopped
-from ....domain.model.stage import Trait
-from ....application.delivery.pipeline_workflow import workflow
+from ....domain.model.stage import StageName, StoryKind, Trait
+from ....domain.model.workflow import NotInRoute
+from ....application.shared.pipeline_workflow import workflow
 from ....application.requests.work_request import RequestWorked
 from ....application.shared.requests import RequestFacts
 
@@ -32,11 +34,12 @@ class RunSession(typing.Protocol):
     def checkpoint(self) -> None: ...
     def cli(self, *args: str, quiet: bool = True, merge: bool = False, cwd: typing.Optional[str] = None,
             env: typing.Optional[typing.Mapping[str, str]] = None) -> typing.Tuple[int, str]: ...
-    def guard_pipeline_start(self) -> int: ...
+    def take_pipeline(self) -> int: ...
     def take_checkout(self) -> int: ...
     def release(self) -> None: ...
     def drop_lock(self) -> int: ...
     def reset_rounds(self, story: str, given_from: str) -> None: ...
+    def kind_of(self, story: str) -> str: ...
     def run_story(self, story: str, tool: str, start: typing.Optional[str], dry: bool) -> int: ...
     def work_request(self, request_id: str, tool: str) -> RequestWorked: ...
     def default_tool(self) -> str: ...
@@ -173,18 +176,22 @@ def run_start(run: typing.Any, options: argparse.Namespace) -> int:
                 err(f"factory: --from {start} names no stage ({' '.join(names)}) — nothing ran, the rounds are as "
                     "they were")
                 return 2
+            try:
+                workflow().target(StoryKind(run.kind_of(story)), StageName(start))
+            except NotInRoute as refused:
+                err(f"factory: {refused} — nothing ran, the rounds are as they were")
+                return 2
             if not options.dry_run:
                 run.reset_rounds(story, start)
         run.gate_first = True
         if not options.dry_run:
-            code = run.take_checkout() or run.guard_pipeline_start()
+            code = run.take_checkout() or run.take_pipeline()
             if code:
                 return int(code)
-            if options.start:
-                run.gates.fresh_window(story)
+            run.gates.fresh_window(story, "--from" if options.start else "the resumed run")
         return int(run.run_story(story, tool, start, options.dry_run))
     if not options.dry_run:
-        code = run.take_checkout() or run.guard_pipeline_start()
+        code = run.take_checkout() or run.take_pipeline()
         if code:
             return int(code)
     return int(run.run_backlog(tool, options.watch, max(1, min(3600, options.interval)), options.dry_run))

@@ -77,7 +77,7 @@ class StoryStanding(DomainService):
             # The record's `stage:` applies the answer — usually the stage that asked, for a judge's
             # story conflict the stage the answer lands in. Until that stage's file cites the id, it is next.
             if record.state == DecisionState.ANSWERED and (
-                    facts is None or record.id in (facts.asks or ()) or record.id.value not in facts.text.value):
+                    facts is None or facts.block.still_asks(record.id) or not facts.block.cites(record.id)):
                 answered.setdefault(record.content.stage, record.id)
         # A story changed since its plan runs from plan, before any answer's stage: that stage would build on a plan
         # of the story as it was (#158). The gate's own `answered:` line takes the planned digest anew, so it does not.
@@ -95,7 +95,9 @@ class StoryStanding(DomainService):
             # Repaired since: the story or its epic is not what the plan gate refused, so the plan gate asks again.
             if Mark.REPAIRED not in run.marks:
                 return Standing(StateName.STOPPED, None, Detail(
-                    "the plan gate refused the story — the backlog needs a fix"))
+                    "the plan gate refused the story's review as stale — the fresh readers read it again (a `reread` "
+                    "request the factory works), then it is planned" if Mark.REREAD_ASKED in run.marks
+                    else "the plan gate refused the story — the backlog needs a fix"))
             return Standing(StateName.IN_PROGRESS, self._workflow.role(Role.PLANS), Detail(
                 "the story changed after the plan gate refused it — planned again"))
         judge = texts.get(self._workflow.role(Role.JUDGES))
@@ -112,12 +114,16 @@ class StoryStanding(DomainService):
                 continue
             if facts.asks is not None:
                 return Standing(StateName.STOPPED, None, Detail(
-                    f"{self._file_of(stage).value} ends in `## needs-human` without an open "
+                    f"{self._file_of(stage).value} asks a person (`needs_human:`) without an open "
                     f"record"))
         if verdict is Judged.CONFLICT:
             return Standing(StateName.STOPPED, None, Detail("the judge found a story conflict"))
         if Mark.INTEGRATE_REFUSED in run.marks:
             refused = run.integrate_report.integration() if run.integrate_report else frozenset()
+            if Refusal.CHECKOUT in refused and Mark.CHECKOUT_CHANGED in run.marks:
+                return Standing(StateName.IN_PROGRESS, self._workflow.role(Role.INTEGRATES), Detail(
+                    "the story or the main checkout changed since it could not take the story's commit — "
+                    "integrated again"))
             if Refusal.CHECKOUT in refused:
                 return Standing(StateName.STOPPED, None, Detail(
                     "the main checkout could not take the story's commit — see "
@@ -169,7 +175,7 @@ class StoryStanding(DomainService):
         if not texts:
             return Standing(StateName.READY, self._workflow.role(Role.PLANS), Detail(""))
         if verdict is Judged.AGAIN:
-            return Standing(StateName.IN_PROGRESS, self._workflow.judged_back(story.kind, texts[self._workflow.role(Role.JUDGES)].text),
+            return Standing(StateName.IN_PROGRESS, self._workflow.judged_back(story.kind, texts[self._workflow.role(Role.JUDGES)].block),
                             Detail("the judge requested changes"))
         missing = next(stage for stage in self._workflow.order(story.kind) if stage not in texts)
         return Standing(StateName.IN_PROGRESS, missing, Detail(f"{self._file_of(missing).value} not written yet"))
