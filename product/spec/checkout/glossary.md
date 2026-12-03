@@ -595,6 +595,19 @@ case returns the case · **Related terms:** `OrderConfirmationMailer`, Order con
 
 ---
 
+### StockReleaseFailedException
+
+**Definition:** Inventory could not give back stock reserved for a checkout session: it refused the release, did not
+answer in time or could not be reached. Raised by the stock reservation port when a compensation releases the
+reservation; the use case logs it and rethrows the original failure, so the customer sees why the request was refused,
+not that the clean-up failed too.
+
+**Type:** Output-port failure (`OutputPortException`) of the stock reservation port. Inventory is a neighbouring
+context: its failure is part of the port's contract whatever the transport, and the adapter translates it ·
+**Related terms:** Reserve stock, Compensation
+
+---
+
 ### ShippingOptionNotOffered
 
 **Definition:** The shipping option the delivery form names is not one the shop offers. Carries the shipping option
